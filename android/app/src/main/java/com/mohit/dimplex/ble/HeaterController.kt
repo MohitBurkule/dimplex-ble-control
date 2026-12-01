@@ -74,7 +74,18 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
                         val r = block(s)
                         setStatus(h.id) { it.copy(lastError = null, failures = 0) }
                         ctx.app.hub.markOk(h)
+                        if (attempt > 0) HubLog.info(HubLog.BLE, "succeeded on attempt ${attempt + 1}", h.label)
                         return@withLock r
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        // The heater often drops the link right after applying a change, or a write/read
+                        // times out. Every command writes absolute values, so redo it on a fresh connection.
+                        last = e
+                        Log.w(TAG, "${h.label}: command attempt ${attempt + 1} failed: ${e.message}")
+                        HubLog.warn(HubLog.BLE, "command attempt ${attempt + 1} failed (${e.message}), retrying", h.label)
+                        onStage(CommandTracker.CONNECTING)
+                        continue
                     } finally {
                         s.close()
                     }
