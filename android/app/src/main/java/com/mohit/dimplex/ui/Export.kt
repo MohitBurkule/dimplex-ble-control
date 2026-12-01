@@ -60,19 +60,40 @@ private suspend fun exportCsv(ctx: Context, uri: Uri, id: String?): Int {
     fun t(ts: Long) = fmt.format(Instant.ofEpochMilli(ts))
     val readings = app.db.readings().all(id)
     val rssi = app.db.rssi().all(id)
+    val events = app.db.events().all()
+    val telemetry = app.db.telemetry().all()
     val out = ctx.contentResolver.openOutputStream(uri) ?: throw IllegalStateException("cannot open file")
     out.bufferedWriter().use { w ->
-        w.write("type,time,heater,mode,setpoint,roomTemp,heating,watts,error,rssi,rssiSource\n")
+        w.write("type,time,heater,mode,setpoint,roomTemp,heating,watts,error,rssi,rssiSource,hubId\n")
         for (r in readings) {
             val mode = if (r.off) "Off" else if (r.mode == null) "" else Dimplex.modeName(r.mode)
             w.write(listOf("reading", t(r.ts), csv(labels[r.heaterId] ?: r.heaterId), mode, r.setpoint?.toString() ?: "",
-                r.roomTemp?.toString() ?: "", r.heating?.toString() ?: "", r.watts?.toString() ?: "", r.error?.toString() ?: "", "", "").joinToString(","))
+                r.roomTemp?.toString() ?: "", r.heating?.toString() ?: "", r.watts?.toString() ?: "", r.error?.toString() ?: "",
+                "", "", r.hubId).joinToString(","))
             w.write("\n")
         }
         for (r in rssi) {
-            w.write(listOf("rssi", t(r.ts), csv(labels[r.heaterId] ?: r.heaterId), "", "", "", "", "", "", r.rssi.toString(), r.source).joinToString(","))
+            w.write(listOf("rssi", t(r.ts), csv(labels[r.heaterId] ?: r.heaterId), "", "", "", "", "", "", r.rssi.toString(), r.source, "").joinToString(","))
+            w.write("\n")
+        }
+
+        // Activity log: every BLE, HTTP, command, hub and peer event.
+        w.write("\n")
+        w.write("time,hubId,level,category,heater,message\n")
+        for (e in events) {
+            w.write(listOf(t(e.ts), e.hubId, e.level, e.category, csv(e.heater ?: ""), csv(e.message)).joinToString(","))
+            w.write("\n")
+        }
+
+        // Five-minute telemetry snapshots.
+        w.write("\n")
+        w.write("time,hubId,batteryPct,charging,wifiRssi,linkMbps,tailscaleUp,freeMb\n")
+        for (s in telemetry) {
+            w.write(listOf(t(s.ts), s.hubId, s.batteryPct?.toString() ?: "", s.charging?.toString() ?: "",
+                s.wifiRssi?.toString() ?: "", s.linkMbps?.toString() ?: "", s.tailscaleUp?.toString() ?: "",
+                s.freeMb?.toString() ?: "").joinToString(","))
             w.write("\n")
         }
     }
-    return readings.size + rssi.size
+    return readings.size + rssi.size + events.size + telemetry.size
 }

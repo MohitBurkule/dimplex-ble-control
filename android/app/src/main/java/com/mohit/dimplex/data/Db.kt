@@ -26,6 +26,37 @@ data class Reading(
     val watts: Int? = null,
     /** Timer mode running our off schedule: shown as Off, not Timer. */
     val off: Boolean = false,
+    /** Hub that recorded this row; every phone has a stable id, even outside hub mode. */
+    val hubId: String = "",
+)
+
+/** One line of the activity log (BLE, HTTP, commands, hub lifecycle, peers, telemetry). */
+@Entity(tableName = "events", indices = [Index("ts"), Index("level"), Index("category")])
+data class Event(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val ts: Long,
+    val hubId: String,
+    /** INFO / WARN / ERROR. */
+    val level: String,
+    /** BLE / HTTP / COMMAND / HUB / TELEMETRY / PEER. */
+    val category: String,
+    /** Heater label, when the event is about one heater. */
+    val heater: String? = null,
+    val message: String,
+)
+
+/** Periodic snapshot for the hub power/network charts (5-minute cadence). */
+@Entity(tableName = "telemetry", indices = [Index("ts"), Index("hubId", "ts")])
+data class TelemetrySample(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val ts: Long,
+    val hubId: String,
+    val batteryPct: Int? = null,
+    val charging: Boolean? = null,
+    val wifiRssi: Int? = null,
+    val linkMbps: Double? = null,
+    val tailscaleUp: Boolean? = null,
+    val freeMb: Long? = null,
 )
 
 @Entity(tableName = "rssi", indices = [Index("heaterId", "ts"), Index("ts")])
@@ -61,9 +92,9 @@ interface ReadingDao {
     @Query("SELECT * FROM readings WHERE heaterId = :id ORDER BY ts DESC LIMIT 1")
     suspend fun latest(id: String): Reading?
 
-    /** Closed window of readings, oldest first (hub history). */
-    @Query("SELECT * FROM readings WHERE heaterId = :id AND ts >= :since ORDER BY ts")
-    suspend fun since(id: String, since: Long): List<Reading>
+    /** Closed window of readings, oldest first (hub history); [hubId] filters to one hub. */
+    @Query("SELECT * FROM readings WHERE heaterId = :id AND ts >= :since AND (:hubId IS NULL OR hubId = :hubId) ORDER BY ts")
+    suspend fun since(id: String, since: Long, hubId: String?): List<Reading>
 
     @Query("SELECT AVG(roomTemp) FROM readings WHERE heaterId = :id AND ts >= :since AND roomTemp IS NOT NULL")
     suspend fun avgRoomTempFor(id: String, since: Long): Double?
@@ -99,12 +130,63 @@ interface RssiDao {
 
     @Query("DELETE FROM rssi WHERE ts < :before")
     suspend fun prune(before: Long)
+
+    /**
+     * Strongest recent advertisement RSSI per heater. Heaters stop advertising while connected, so a
+     * hub's own samples only exist while it is the one not connected: this is the ownership signal.
+     */
+    @Query("SELECT heaterId, MAX(rssi) AS rssi, MAX(ts) AS ts FROM rssi WHERE ts >= :since GROUP BY heaterId")
+    suspend fun maxSince(since: Long): List<HeaterRssi>
 }
 
-@Database(entities = [Reading::class, RssiSample::class], version = 3, exportSchema = true)
+@Dao
+interface EventDao {
+    @Insert suspend fun insert(e: Event)
+
+    /** Filtered newest-first slice of the log (hub GET /api/logs). */
+    @Query(
+        "SELECT * FROM events WHERE ts >= :since" +
+            " AND (:level IS NULL OR level = :level)" +
+            " AND (:category IS NULL OR category = :category)" +
+            " AND (:hubId IS NULL OR hubId = :hubId) ORDER BY ts DESC LIMIT :limit"
+    )
+    suspend fun query(since: Long, level: String?, category: String?, hubId: String?, limit: Int): List<Event>
+
+    @Query("SELECT * FROM events WHERE id = :id")
+    suspend fun byId(id: Long): Event?
+
+    /** Whole log, oldest first (CSV export). */
+    @Query("SELECT * FROM events ORDER BY ts")
+    suspend fun all(): List<Event>
+
+    @Query("DELETE FROM events WHERE ts < :before")
+    suspend fun prune(before: Long)
+}
+
+@Dao
+interface TelemetryDao {
+    @Insert suspend fun insert(t: TelemetrySample)
+
+    @Query("SELECT * FROM telemetry WHERE ts >= :since ORDER BY ts")
+    suspend fun since(since: Long): List<TelemetrySample>
+
+    @Query("SELECT * FROM telemetry ORDER BY ts")
+    suspend fun all(): List<TelemetrySample>
+
+    @Query("DELETE FROM telemetry WHERE ts < :before")
+    suspend fun prune(before: Long)
+}
+
+@Database(
+    entities = [Reading::class, RssiSample::class, Event::class, TelemetrySample::class],
+    version = 4,
+    exportSchema = true,
+)
 abstract class AppDb : RoomDatabase() {
     abstract fun readings(): ReadingDao
     abstract fun rssi(): RssiDao
+    abstract fun events(): EventDao
+    abstract fun telemetry(): TelemetryDao
 
     companion object {
         fun build(ctx: Context) = Room.databaseBuilder(ctx, AppDb::class.java, "dimplex.db")

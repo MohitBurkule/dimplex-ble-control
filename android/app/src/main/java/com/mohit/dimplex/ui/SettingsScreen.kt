@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -24,7 +25,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -35,8 +38,12 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.mohit.dimplex.app
+import com.mohit.dimplex.hub.HubDto
 import com.mohit.dimplex.hub.hubUrls
 import com.mohit.dimplex.service.TrackerService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -53,6 +60,21 @@ fun SettingsScreen(nav: NavController) {
     var hub by remember { mutableStateOf(s.hubEnabled) }
     var hubPort by remember { mutableStateOf(s.hubPort.toString()) }
     var hubToken by remember { mutableStateOf(s.hubToken) }
+    var hubName by remember { mutableStateOf(s.hubName) }
+    var peers by remember { mutableStateOf(s.peerHubsRaw) }
+    var tele by remember { mutableStateOf<HubDto?>(null) }
+    val owners = remember { mutableStateMapOf<String, String>() }
+
+    LaunchedEffect(hub) {
+        if (!hub) {
+            tele = null
+            return@LaunchedEffect
+        }
+        while (true) {
+            tele = withContext(Dispatchers.IO) { runCatching { ctx.app.hub.hubDto() }.getOrNull() }
+            delay(10_000)
+        }
+    }
 
     Scaffold(topBar = {
         TopAppBar(title = { Text("Settings") },
@@ -76,24 +98,48 @@ fun SettingsScreen(nav: NavController) {
                 singleLine = true, modifier = Modifier.fillMaxWidth())
             Text("Tasker intents: see docs/tasker.md. Poll interval changes apply after the next cycle.", style = MaterialTheme.typography.bodySmall)
 
+            HorizontalDivider()
             Text("Phone as hub", style = MaterialTheme.typography.titleSmall)
             Toggle("Hub mode (web page + API)", hub) { on ->
                 hub = on; s.hubEnabled = on
                 if (on && !service) { service = true; s.serviceEnabled = true }
                 if (service) TrackerService.reloadHub(ctx)
             }
+            OutlinedTextField(hubName, { hubName = it; s.hubName = it }, label = { Text("Hub name (shown to peers, default device model)") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(hubPort, { t ->
                 hubPort = t
                 val v = t.toIntOrNull()
                 if (v != null && v in 1024..65535 && v != s.hubPort) { s.hubPort = v; if (hub) TrackerService.reloadHub(ctx) }
             }, label = { Text("Hub port (1024–65535)") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(hubToken, { hubToken = it; s.hubToken = it }, label = { Text("Hub token (empty = no auth)") },
+            OutlinedTextField(hubToken, { hubToken = it; s.hubToken = it }, label = { Text("Shared hub token (same on every hub; empty = no auth)") },
                 singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(peers, { peers = it; s.peerHubsRaw = it }, label = { Text("Peer hubs (http://100.x.y.z:8080, comma or newline separated)") },
+                singleLine = false, modifier = Modifier.fillMaxWidth())
+            Text("Each hub needs the same token and the full peer list. Only one hub connects to a heater at a time.",
+                style = MaterialTheme.typography.bodySmall)
+
             if (hub) {
+                HubStatusCard(tele, s.hubId)
                 val urls = remember(hub, hubPort) { hubUrls(s.hubPort) }
                 Text(if (urls.isEmpty()) "No network address yet (Wi-Fi off?)" else "Reachable at:", style = MaterialTheme.typography.bodyMedium)
                 urls.forEach { Text(if (hubToken.isEmpty()) it else "$it/?token=…", style = MaterialTheme.typography.bodySmall) }
+
+                HorizontalDivider()
+                Text("Heater ownership", style = MaterialTheme.typography.titleSmall)
+                Text("Empty = automatic (strongest RSSI wins, ties to the lowest hub id). Set a hub name or id to pin a heater.",
+                    style = MaterialTheme.typography.bodySmall)
+                for (h in ctx.app.heaters.list.value) {
+                    val current = owners[h.label] ?: s.ownerOverride(h.label)
+                    OutlinedTextField(
+                        current,
+                        { v -> owners[h.label] = v; s.setOwnerOverride(h.label, v) },
+                        label = { Text("${h.label} owner (hub name or id)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
             TextButton(onClick = {
                 runCatching {
@@ -101,9 +147,46 @@ fun SettingsScreen(nav: NavController) {
                 }
             }) { Text("Disable battery optimisation for this app") }
             Text("Hub mode keeps serving with the screen off: leave the phone plugged in, exempt it from battery " +
-                "optimisation and reach it over Wi-Fi/Tailscale. The token takes effect when hub mode is toggled.", style = MaterialTheme.typography.bodySmall)
+                "optimisation and reach it over Wi-Fi/Tailscale. The token takes effect when hub mode is toggled.",
+                style = MaterialTheme.typography.bodySmall)
         }
     }
+}
+
+/** Live telemetry of this hub (same numbers as GET /api/hub), shown while hub mode is on. */
+@Composable
+private fun HubStatusCard(t: HubDto?, hubId: String) {
+    Text("Hub status", style = MaterialTheme.typography.titleSmall)
+    if (t == null) {
+        Text("Reading telemetry…", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    val b = t.battery
+    val w = t.wifi
+    val n = t.network
+    val m = t.memory
+    val lines = buildList {
+        add("Battery ${b?.percent?.let { "$it%" } ?: "?"}" +
+            (if (b?.charging == true) " · charging" else "") +
+            (b?.plugged?.takeIf { it != "none" }?.let { " · $it" } ?: "") +
+            (b?.tempC?.let { " · %.1f °C".format(it) } ?: "") +
+            (b?.health?.let { " · $it" } ?: ""))
+        add("Wi-Fi " + (if (w?.connected == true) "connected" else "down") +
+            (w?.ssid?.let { " · $it" } ?: " · SSID hidden") +
+            (w?.rssiDbm?.let { " · $it dBm" } ?: "") +
+            (w?.linkMbps?.let { " · $it Mbit/s" } ?: "") +
+            (w?.ip?.let { " · $it" } ?: ""))
+        add("Tailscale " + (if (n?.tailscaleUp == true) "up ${n?.tailscaleIp ?: ""}" else "down") +
+            " · v${t.appVersion} · up ${t.uptimeSec / 60} min · RAM ${m?.freeMb ?: "?"}/${m?.totalMb ?: "?"} MB")
+        add("Hub ${t.hubName} · ${t.hubId.take(8)}${if (t.hubId == hubId) " (this phone)" else ""} · bluetooth ${if (t.bluetooth?.enabled == true) "on" else "off"}")
+        for (h in t.heaters) {
+            add("${h.label}: ${if (h.ownedByThisHub) "owned" else "peer"}" +
+                " · ok ${h.okCount} / fail ${h.failCount}" +
+                (if (h.rssi != null) " · ${h.rssi} dBm" else "") +
+                (h.lastError?.let { " · $it" } ?: ""))
+        }
+    }
+    lines.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
 }
 
 @Composable

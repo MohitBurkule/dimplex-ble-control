@@ -5,12 +5,14 @@ import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.mohit.dimplex.app
 import com.mohit.dimplex.data.AppDb
 import com.mohit.dimplex.data.HeaterConfig
 import com.mohit.dimplex.data.HeaterStore
 import com.mohit.dimplex.data.Reading
 import com.mohit.dimplex.data.RssiSample
 import com.mohit.dimplex.data.Settings
+import com.mohit.dimplex.hub.HubLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,11 +53,14 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
             for (attempt in 0 until 3) {
                 if (attempt > 0) delay(1_000L * attempt * attempt + 500)
                 val s = try { GattSession.open(ctx, device) } catch (e: CancellationException) { throw e } catch (e: Throwable) {
-                    last = e; Log.w(TAG, "${h.label}: connect attempt ${attempt + 1} failed: ${e.message}"); continue
+                    last = e; Log.w(TAG, "${h.label}: connect attempt ${attempt + 1} failed: ${e.message}")
+                    HubLog.warn(HubLog.BLE, "connect attempt ${attempt + 1} failed: ${e.message}", h.label)
+                    continue
                 }
                 try {
                     val r = block(s)
                     setStatus(h.id) { it.copy(lastError = null, failures = 0) }
+                    ctx.app.hub.markOk(h)
                     return@withLock r
                 } finally {
                     s.close()
@@ -63,7 +68,12 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
             }
             throw last ?: GattException("connect failed")
         } catch (e: Throwable) {
-            if (e !is CancellationException) setStatus(h.id) { it.copy(lastError = e.message ?: e.javaClass.simpleName, failures = it.failures + 1) }
+            if (e !is CancellationException) {
+                val msg = e.message ?: e.javaClass.simpleName
+                setStatus(h.id) { it.copy(lastError = msg, failures = it.failures + 1) }
+                HubLog.error(HubLog.BLE, "link failed: $msg", h.label)
+                ctx.app.hub.markFail(h, msg)
+            }
             throw e
         } finally {
             setStatus(h.id) { it.copy(busy = false) }
@@ -73,7 +83,9 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
     /** Read everything of interest from an open session and persist it. */
     private suspend fun readAll(h: HeaterConfig, s: GattSession): Reading {
         suspend fun <T> opt(f: suspend () -> T): T? = try { f() } catch (e: CancellationException) { throw e } catch (e: Exception) {
-            Log.w(TAG, "${h.label}: ${e.message}"); null
+            Log.w(TAG, "${h.label}: ${e.message}")
+            HubLog.warn(HubLog.BLE, "read/write failed: ${e.message}", h.label)
+            null
         }
         if (_status.value[h.id]?.model == null) {
             val m = opt { Dimplex.model(s.read(Dimplex.MODEL)) }
@@ -110,13 +122,22 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
         }
         opt { s.rssi() }?.let { db.rssi().insert(RssiSample(heaterId = h.id, ts = System.currentTimeMillis(), rssi = it, source = "conn")) }
         if (mode == null && sp == null && room == null) throw GattException("no data read (not paired?)")
-        val r = Reading(heaterId = h.id, ts = System.currentTimeMillis(), mode = mode, setpoint = sp, roomTemp = room, heating = heating, error = err, watts = watts, off = off)
+        val r = Reading(heaterId = h.id, ts = System.currentTimeMillis(), mode = mode, setpoint = sp, roomTemp = room, heating = heating, error = err, watts = watts, off = off, hubId = settings.hubId)
         db.readings().insert(r)
         broadcastState(h, r)
         return r
     }
 
-    suspend fun poll(h: HeaterConfig): Reading = withHeater(h) { readAll(h, it) }
+    suspend fun poll(h: HeaterConfig): Reading {
+        val r = withHeater(h) { readAll(h, it) }
+        HubLog.info(
+            HubLog.BLE,
+            "poll ok: mode=${if (r.off) "off" else r.mode} target=${r.setpoint} room=${r.roomTemp} " +
+                "heating=${r.heating} watts=${r.watts}",
+            h.label,
+        )
+        return r
+    }
 
     /** Set target temperature (leaves Frost first by switching to Eco), then read back. */
     suspend fun setTemp(h: HeaterConfig, temp: Int): Reading = withHeater(h) { s ->

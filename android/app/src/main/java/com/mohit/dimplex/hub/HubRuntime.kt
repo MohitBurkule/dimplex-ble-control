@@ -1,0 +1,409 @@
+package com.mohit.dimplex.hub
+
+import android.content.Context
+import android.util.Log
+import com.mohit.dimplex.app
+import com.mohit.dimplex.data.HeaterConfig
+import com.mohit.dimplex.data.TelemetrySample
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+
+/** Who is allowed to open the BLE link to a heater. [url] is null for this phone. */
+data class Owner(val hubId: String, val hubName: String, val url: String?)
+
+/**
+ * Multi-hub coordination.
+ *
+ * A heater accepts exactly one Bluetooth connection, so exactly one hub may poll it. Ownership is
+ * decided here and shared with the rest of the app:
+ *  - a manual override in settings (hub name or hub id) always wins;
+ *  - otherwise the hub that last *heard* the heater best owns it: each hub publishes its strongest
+ *    advertisement RSSI of the last 30 minutes in GET /api/hub and the strongest signal wins, ties
+ *    broken by the lowest hub id;
+ *  - if no peer has been reachable for more than 3 minutes this hub only claims heaters it can hear
+ *    itself, and per-heater connection backoff keeps two partitioned hubs from hammering the same
+ *    heater: with no peers it behaves like a single hub.
+ *
+ * Ownership is re-evaluated every 2 minutes. Network I/O happens on Dispatchers.IO and never while
+ * [com.mohit.dimplex.ble.BleLock] is held.
+ */
+class HubRuntime(context: Context) {
+    private val ctx = context.applicationContext
+    private val app get() = ctx.app
+    private val settings get() = app.settings
+
+    private class Health(
+        var lastOkTs: Long? = null,
+        var lastErrorTs: Long? = null,
+        var lastError: String? = null,
+        var consecutiveFailures: Int = 0,
+        var okCount: Long = 0,
+        var failCount: Long = 0,
+    )
+
+    private data class PeerHub(val url: String, val dto: HubDto)
+    private data class StatusView(val dto: StatusDto?, val stale: Boolean)
+
+    /** heater id -> link health since process start. */
+    private val health = ConcurrentHashMap<String, Health>()
+
+    /** lowercase heater label -> owner. Read from the polling loop, written by the 2-minute pass. */
+    @Volatile
+    private var owners: Map<String, Owner> = emptyMap()
+
+    @Volatile
+    private var lastPeerOkMs = 0L
+
+    @Volatile
+    private var peersWereReachable = false
+
+    private val lastStatusFailLog = ConcurrentHashMap<String, Long>()
+    private val peerCache = ConcurrentHashMap<String, Pair<Long, HubDto>>()
+    private val peerCacheLock = Mutex()
+    private val statusCache = ConcurrentHashMap<String, Pair<Long, StatusDto>>()
+    private val statusLock = Mutex()
+    private var loops: Job? = null
+
+    fun thisHub() = Owner(settings.hubId, settings.hubName, null)
+
+    fun ownerOf(label: String): Owner? = owners[label.lowercase()]
+
+    /** True when this phone may open the BLE link to [label]. Unknown heaters default to yes. */
+    fun isOwner(label: String): Boolean {
+        if (!settings.hubEnabled) return true
+        val o = owners[label.lowercase()] ?: return true
+        return o.url == null
+    }
+
+    fun start(scope: CoroutineScope) {
+        if (loops?.isActive == true) return
+        loops = scope.launch(Dispatchers.IO) {
+            launch {
+                while (isActive) {
+                    runCatching { refreshOwnership() }.onFailure { Log.w(HubServer.TAG, "ownership: ${it.message}") }
+                    delay(2 * 60_000L)
+                }
+            }
+            launch {
+                while (isActive) {
+                    runCatching { snapshotTelemetry() }.onFailure { Log.w(HubServer.TAG, "telemetry: ${it.message}") }
+                    delay(5 * 60_000L)
+                }
+            }
+        }
+    }
+
+    fun stop() {
+        loops?.cancel()
+        loops = null
+        owners = emptyMap()
+    }
+
+    // ---- link health -------------------------------------------------------------------------
+
+    fun markOk(h: HeaterConfig) {
+        val e = health.computeIfAbsent(h.id) { Health() }
+        synchronized(e) {
+            e.lastOkTs = System.currentTimeMillis()
+            e.okCount++
+            e.consecutiveFailures = 0
+            e.lastError = null
+        }
+    }
+
+    fun markFail(h: HeaterConfig, error: String?) {
+        val e = health.computeIfAbsent(h.id) { Health() }
+        synchronized(e) {
+            e.lastErrorTs = System.currentTimeMillis()
+            e.lastError = error
+            e.failCount++
+            e.consecutiveFailures++
+        }
+    }
+
+    // ---- telemetry ---------------------------------------------------------------------------
+
+    /** GET /api/hub for this phone. */
+    suspend fun hubDto(): HubDto = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val rssi = runCatching {
+            app.db.rssi().maxSince(now - 30 * 60_000L)
+        }.getOrDefault(emptyList()).mapNotNull { s ->
+            app.heaters.byId(s.heaterId)?.let { it.label to s.rssi.toInt() }
+        }.toMap()
+        val heaters = app.heaters.list.value.map { h ->
+            val st = health[h.id]
+            HubHeaterDto(
+                label = h.label,
+                ownedByThisHub = isOwner(h.label),
+                lastOkTs = st?.lastOkTs,
+                lastErrorTs = st?.lastErrorTs,
+                lastError = st?.lastError ?: app.controller.status.value[h.id]?.lastError,
+                consecutiveFailures = st?.consecutiveFailures ?: 0,
+                okCount = st?.okCount ?: 0,
+                failCount = st?.failCount ?: 0,
+                rssi = rssi[h.label],
+            )
+        }
+        Telemetry.hubDto(ctx, heaters)
+    }
+
+    /** This hub plus every peer that answered. */
+    suspend fun hubs(): HubsDto = withContext(Dispatchers.IO) {
+        val list = mutableListOf(hubDto())
+        val reachable = mutableListOf<String>()
+        for (p in peerHubs()) {
+            list += p.dto
+            reachable += p.url
+        }
+        HubsDto(hubs = list, inReach = reachable)
+    }
+
+    private suspend fun snapshotTelemetry() {
+        val b = Telemetry.battery(ctx)
+        val w = Telemetry.wifi(ctx)
+        val n = Telemetry.network()
+        val m = Telemetry.memory()
+        app.db.telemetry().insert(
+            TelemetrySample(
+                ts = System.currentTimeMillis(),
+                hubId = settings.hubId,
+                batteryPct = b.percent,
+                charging = b.charging,
+                wifiRssi = w.rssiDbm,
+                linkMbps = w.linkMbps,
+                tailscaleUp = n.tailscaleUp,
+                freeMb = m.freeMb,
+            )
+        )
+        HubLog.info(
+            HubLog.TELEMETRY,
+            "battery=${b.percent ?: "?"}% charging=${b.charging} wifi=${w.rssiDbm ?: "?"}dBm " +
+                "tailscale=${if (n.tailscaleUp) "up" else "down"} free=${m.freeMb}MB"
+        )
+    }
+
+    // ---- peers -------------------------------------------------------------------------------
+
+    /** Peer hubs that answered GET /api/hub, cached for 15 s. */
+    private suspend fun peerHubs(force: Boolean = false): List<PeerHub> {
+        val urls = settings.peerUrls()
+        if (urls.isEmpty()) return emptyList()
+        val token = settings.hubToken
+        val mine = settings.hubId
+        val out = mutableListOf<PeerHub>()
+        peerCacheLock.withLock {
+            for (u in urls) {
+                val now = System.currentTimeMillis()
+                val cached = peerCache[u]
+                val dto = if (!force && cached != null && now - cached.first < 15_000L) {
+                    cached.second
+                } else {
+                    val reply = PeerClient.get(u, "/api/hub", token)
+                    val fresh = reply?.takeIf { it.ok }?.let { r ->
+                        runCatching { peerJson.decodeFromString(HubDto.serializer(), r.body) }.getOrNull()
+                    }
+                    if (fresh != null) {
+                        peerCache[u] = now to fresh
+                        fresh
+                    } else {
+                        peerCache.remove(u)
+                        null
+                    }
+                }
+                if (dto != null && dto.hubId != mine) out += PeerHub(u, dto)
+            }
+        }
+        if (out.isNotEmpty()) lastPeerOkMs = System.currentTimeMillis()
+        return out
+    }
+
+    // ---- ownership ---------------------------------------------------------------------------
+
+    suspend fun refreshOwnership() = withContext(Dispatchers.IO) {
+        val heaters = app.heaters.list.value
+        val now = System.currentTimeMillis()
+        val local = localRssi(now)
+        val configured = settings.peerUrls()
+        val peers = if (configured.isEmpty()) emptyList() else peerHubs(force = true)
+        val reachable = peers.isNotEmpty()
+        if (reachable != peersWereReachable) {
+            peersWereReachable = reachable
+            if (reachable) HubLog.info(HubLog.PEER, "${peers.size} peer hub(s) reachable")
+            else HubLog.warn(HubLog.PEER, "no peer hub reachable: claiming only heaters this hub can hear")
+        }
+        val stale = configured.isNotEmpty() && now - lastPeerOkMs > 3 * 60_000L
+        val overrides = settings.ownerOverrides()
+        val next = HashMap<String, Owner>()
+        for (h in heaters) {
+            val key = h.label.lowercase()
+            val manual = resolveOwner(overrides[key] ?: "", peers)
+            val owner = manual ?: when {
+                configured.isEmpty() -> thisHub()
+                stale -> if (local.containsKey(h.label)) thisHub() else null
+                else -> automatic(h.label, local, peers)
+            }
+            if (owner != null) next[key] = owner
+        }
+        for ((key, owner) in next) {
+            if (owners[key]?.hubId != owner.hubId) {
+                HubLog.info(HubLog.HUB, "owner $key -> ${owner.hubName}" + (owner.url?.let { " ($it)" } ?: ""))
+            }
+        }
+        for ((key, owner) in owners) {
+            if (!next.containsKey(key)) HubLog.warn(HubLog.HUB, "owner $key -> none (was ${owner.hubName})")
+        }
+        owners = next
+    }
+
+    /** Strongest advertisement RSSI per heater label in the last 30 minutes, from this phone's scans. */
+    private suspend fun localRssi(now: Long): Map<String, Int> = runCatching {
+        app.db.rssi().maxSince(now - 30 * 60_000L)
+    }.getOrDefault(emptyList()).mapNotNull { s ->
+        app.heaters.byId(s.heaterId)?.let { it.label to s.rssi.toInt() }
+    }.toMap()
+
+    private fun resolveOwner(token: String, peers: List<PeerHub>): Owner? {
+        val t = token.trim()
+        if (t.isEmpty()) return null
+        if (t.equals(settings.hubId, true) || t.equals(settings.hubName, true)) return thisHub()
+        val p = peers.firstOrNull { t.equals(it.dto.hubId, true) || t.equals(it.dto.hubName, true) } ?: return null
+        return Owner(p.dto.hubId, p.dto.hubName, p.url)
+    }
+
+    private fun automatic(label: String, local: Map<String, Int>, peers: List<PeerHub>): Owner? {
+        val mine = settings.hubId
+        val cands = LinkedHashMap<String, Int?>()
+        cands[mine] = local[label]
+        for (p in peers) {
+            cands[p.dto.hubId] = p.dto.heaters.firstOrNull { it.label.equals(label, true) }?.rssi
+        }
+        val withRssi = cands.filterValues { it != null }
+        val winner = if (withRssi.isNotEmpty()) {
+            // Strongest signal wins; equal signals go to the lowest hub id so both sides agree.
+            withRssi.entries.maxWithOrNull(compareBy<Map.Entry<String, Int?>> { it.value }.thenByDescending { it.key })?.key
+        } else {
+            // Nobody has heard it: still elect exactly one hub so somebody polls it.
+            cands.keys.minOrNull()
+        } ?: return thisHub()
+        if (winner == mine) return thisHub()
+        val p = peers.firstOrNull { it.dto.hubId == winner } ?: return thisHub()
+        return Owner(p.dto.hubId, p.dto.hubName, p.url)
+    }
+
+    // ---- merged status and command forwarding ------------------------------------------------
+
+    /**
+     * Merged view for GET /api/status. [proxyOk] is false when the caller is itself a hub proxying
+     * this request: two hubs that disagree about ownership must not bounce the request forever.
+     */
+    suspend fun mergedStatus(proxyOk: Boolean = true): StatusDto = withContext(Dispatchers.IO) {
+        val nowMs = System.currentTimeMillis()
+        val local = thisHub()
+        val views = HashMap<String, StatusView>()
+        val out = mutableListOf<HeaterStatusDto>()
+        for (h in app.heaters.list.value) {
+            val owner = owners[h.label.lowercase()] ?: local
+            val ownerUrl = owner.url
+            if (ownerUrl == null) {
+                out += localEntry(h, owner, nowMs)
+                continue
+            }
+            if (!proxyOk) {
+                out += HeaterStatusDto(
+                    label = h.label,
+                    error = "owned by ${owner.hubName}",
+                    ownerHubId = owner.hubId,
+                    ownerHubName = owner.hubName,
+                    stale = true,
+                )
+                continue
+            }
+            val view = views.getOrPut(ownerUrl) { ownerStatus(owner) }
+            val peerEntry = view.dto?.heaters?.firstOrNull { it.label.equals(h.label, true) }
+            out += if (peerEntry != null) {
+                peerEntry.copy(ownerHubId = owner.hubId, ownerHubName = owner.hubName, stale = view.stale)
+            } else {
+                HeaterStatusDto(
+                    label = h.label,
+                    error = if (view.dto == null) "hub ${owner.hubName} unreachable" else "not reported by ${owner.hubName}",
+                    ownerHubId = owner.hubId,
+                    ownerHubName = owner.hubName,
+                    stale = true,
+                )
+            }
+        }
+        StatusDto(hub = settings.hubName, interval = settings.pollSeconds, heaters = out)
+    }
+
+    private suspend fun localEntry(h: HeaterConfig, owner: Owner, nowMs: Long): HeaterStatusDto {
+        val r = app.db.readings().latest(h.id)
+        return HeaterStatusDto(
+            label = h.label,
+            reading = r?.let { readingDto(it, app.db.rssi().latestRssi(h.id)) },
+            error = app.controller.status.value[h.id]?.lastError,
+            age = r?.let { (nowMs - it.ts) / 1000 },
+            avg24 = app.db.readings().avgRoomTempFor(h.id, nowMs - 86_400_000L),
+            ownerHubId = owner.hubId,
+            ownerHubName = owner.hubName,
+            stale = false,
+        )
+    }
+
+    /** Owner's /api/status, cached 30 s; on failure the last copy is returned with stale = true. */
+    private suspend fun ownerStatus(owner: Owner): StatusView {
+        val url = owner.url ?: return StatusView(null, false)
+        statusCache[url]?.let { (at, dto) -> if (System.currentTimeMillis() - at < 30_000L) return StatusView(dto, false) }
+        return statusLock.withLock {
+            statusCache[url]?.let { (at, dto) -> if (System.currentTimeMillis() - at < 30_000L) return@withLock StatusView(dto, false) }
+            val now = System.currentTimeMillis()
+            val reply = PeerClient.get(url, "/api/status", settings.hubToken, PROXY_HEADER)
+            val dto = reply?.takeIf { it.ok }?.let { r ->
+                runCatching { peerJson.decodeFromString(StatusDto.serializer(), r.body) }.getOrNull()
+            }
+            if (dto != null) {
+                statusCache[url] = now to dto
+                lastPeerOkMs = now
+                StatusView(dto, false)
+            } else {
+                val lastLog = lastStatusFailLog[url] ?: 0L
+                if (now - lastLog > 60_000L) {
+                    lastStatusFailLog[url] = now
+                    HubLog.warn(HubLog.PEER, "status of ${owner.hubName} ($url) unreachable")
+                }
+                StatusView(statusCache[url]?.second, true)
+            }
+        }
+    }
+
+    /** Send a command for a heater this hub does not own to its owner. Null = nobody to forward to. */
+    suspend fun forward(label: String, what: String, body: String): PeerClient.Reply? = withContext(Dispatchers.IO) {
+        val owner = owners[label.lowercase()] ?: return@withContext null
+        val url = owner.url ?: return@withContext null
+        val path = "/api/heater/" + URLEncoder.encode(label, "UTF-8").replace("+", "%20") + "/" + what
+        val reply = PeerClient.post(url, path, settings.hubToken, body)
+        if (reply == null || !reply.ok) {
+            HubLog.warn(HubLog.PEER, "forward $what $label to ${owner.hubName} failed (${reply?.status ?: "unreachable"})", label)
+        } else {
+            HubLog.info(HubLog.PEER, "forwarded $what $label to ${owner.hubName}", label)
+        }
+        reply
+    }
+
+    companion object {
+        /** Process start, for uptimeSec in GET /api/hub. */
+        val bootMs: Long = System.currentTimeMillis()
+
+        /** Marks a hub-to-hub call so the receiving hub answers from its own data only. */
+        val PROXY_HEADER = mapOf("X-Dimplex-Proxy" to "1")
+    }
+}

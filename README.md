@@ -33,9 +33,54 @@ same web page and JSON API as `cli/hub.py` on port 8080, so your everyday phone 
 5. Keep the phone plugged in and centrally placed (it needs Bluetooth range to every heater).
 6. From your phone's browser open `http://<tailscale-name>:8080`.
 
-Heaters accept one BLE connection at a time, so close this app on the other phones at home (or turn their
-tracking service off): the hub must be the only client. Commands from the page and the hub's polling share
-one queue, so they never collide with each other.
+Heaters accept one BLE connection at a time, so only the owning hub may poll a given heater. Commands from
+the page and the hub's polling share one queue, so they never collide with each other.
+
+#### Hub telemetry
+`GET /api/hub` describes the phone running the hub: `hubId` (stable random UUID, generated once), `hubName`
+(editable, defaults to the device model), `appVersion`, `uptimeSec`, `battery {percent, charging, plugged,
+tempC, health}`, `wifi {connected, ssid, rssiDbm, linkMbps, frequencyMHz, ip}`, `network {tailscaleUp,
+tailscaleIp, allIps}` (`tailscaleUp` = a `tun*` interface holds a 100.64.0.0/10 address), `bluetooth
+{enabled}`, per-heater link health (`ownedByThisHub`, `lastOkTs`, `lastErrorTs`, `lastError`,
+`consecutiveFailures`, `okCount`, `failCount`, plus the strongest recent `rssi`), `memory` and `serverTime`.
+Without the location permission Android hides the SSID; the field is then null.
+
+The web page shows a **Hub status** card at the top (battery, Wi-Fi SSID and dBm, Tailscale up/down,
+uptime, version, per-heater link health), `/api/hubs` lists every hub side by side, and the app shows the
+same numbers under Settings → Hub status while hub mode is on.
+
+#### Logs and telemetry
+Every BLE connect/read/write failure, a success summary per poll, every HTTP request (method, path, status,
+remote IP, ms), every command (who/what/result), hub start/stop, settings changes, peer sync results and a
+5-minute telemetry snapshot are stored in the app database:
+
+- `events(ts, hubId, level, category, heater, message)` with category `BLE`, `HTTP`, `COMMAND`, `HUB`,
+  `TELEMETRY` or `PEER` — `GET /api/logs?since=<unix>&level=&category=&limit=500`,
+- `telemetry(ts, hubId, batteryPct, charging, wifiRssi, linkMbps, tailscaleUp, freeMb)` —
+  `GET /api/telemetry?hours=24`.
+
+The page has a **Logs** section (last 100 events, filterable by category) and the app's CSV export includes
+both tables. Events and telemetry older than 30 days are pruned daily.
+
+#### Several hubs in one home
+Two hubs polling the same heater collide (the heater stops advertising and refuses the second connection),
+so every heater has exactly one owning hub. Run hub mode on any number of spare phones:
+
+1. Pick one **shared token** and set it on every hub.
+2. List the other hubs under Settings → **Peer hubs** (`http://100.x.y.z:8080`, comma or newline separated);
+   give every hub the full list and the same token.
+3. Ownership, re-evaluated every 2 minutes:
+   - a per-heater **owner override** in settings (hub name or hub id) always wins;
+   - otherwise each hub publishes its strongest advertisement RSSI per heater from the last 30 minutes in
+     `GET /api/hub` and the strongest signal wins, ties broken by the lowest `hubId` string;
+   - a hub that has not reached any peer for more than 3 minutes claims only heaters it can hear itself, and
+     connection failures stay on exponential backoff, so two partitioned hubs do not hammer the same heater.
+
+Ownership changes are logged. Non-owners do not connect: they serve the owner's data by proxying
+`GET /api/status` (cached 30 s, 3 s timeout, `ownerHubId`/`ownerHubName`/`stale` fields) and forward
+`POST /api/heater/...` commands to the owner with the shared token. `GET /api/hubs` returns this hub plus
+every reachable peer, and `GET /api/history` takes an optional `hubId` filter because every reading row now
+carries the id of the hub that recorded it.
 
 ## Heater simulator (test without hardware)
 `sim/heater_sim.py` turns a Linux laptop into a fake heater over BLE, speaking the same protocol

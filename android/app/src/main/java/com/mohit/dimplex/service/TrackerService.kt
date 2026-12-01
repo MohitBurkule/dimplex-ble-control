@@ -18,6 +18,7 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.mohit.dimplex.app
 import com.mohit.dimplex.ble.RssiScanner
+import com.mohit.dimplex.hub.HubLog
 import com.mohit.dimplex.hub.HubServer
 import com.mohit.dimplex.ui.MainActivity
 import kotlinx.coroutines.Job
@@ -36,6 +37,8 @@ class TrackerService : LifecycleService() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var pollText = "Starting…"
+    /** True while hub mode runs, so we only log real transitions. */
+    private var hubWasOn = false
 
     override fun onCreate() {
         super.onCreate()
@@ -54,6 +57,8 @@ class TrackerService : LifecycleService() {
             while (true) {
                 val week = System.currentTimeMillis() - 30L * 24 * 3600 * 1000
                 app.db.readings().prune(week); app.db.rssi().prune(week)
+                app.db.events().prune(week); app.db.telemetry().prune(week)
+                HubLog.info(HubLog.HUB, "pruned readings, rssi, events and telemetry older than 30 days")
                 delay(6 * 3600 * 1000L)
             }
         }
@@ -75,7 +80,8 @@ class TrackerService : LifecycleService() {
         pollJob = lifecycleScope.launch {
             while (true) {
                 val now = System.currentTimeMillis()
-                app.controller.pollAll(skip = { (nextTry[it.id] ?: 0) > now })
+                // A heater accepts one connection: only the owning hub may poll it.
+                app.controller.pollAll(skip = { (nextTry[it.id] ?: 0) > now || (hub != null && !app.hub.isOwner(it.label)) })
                 val st = app.controller.status.value
                 for (h in app.heaters.list.value) {
                     val f = st[h.id]?.failures ?: 0
@@ -96,7 +102,14 @@ class TrackerService : LifecycleService() {
         val s = app.settings
         if (s.hubEnabled) {
             acquireLocks()
+            // Ownership pass + 5-minute telemetry snapshots for the multi-hub view.
+            app.hub.start(lifecycleScope)
             hub = HubServer(this, s.hubPort, s.hubToken).also { it.start(lifecycleScope) }
+            if (!hubWasOn) HubLog.info(HubLog.HUB, "hub mode on: ${s.hubName} (${s.hubId}) port ${s.hubPort}")
+            hubWasOn = true
+        } else if (hubWasOn) {
+            HubLog.info(HubLog.HUB, "hub mode off")
+            hubWasOn = false
         }
         update(pollText)
     }
@@ -104,6 +117,7 @@ class TrackerService : LifecycleService() {
     private fun stopHub() {
         hub?.stop()
         hub = null
+        app.hub.stop()
         runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
         runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
     }

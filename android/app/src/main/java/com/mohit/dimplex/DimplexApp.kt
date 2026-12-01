@@ -5,6 +5,8 @@ import com.mohit.dimplex.ble.HeaterController
 import com.mohit.dimplex.data.AppDb
 import com.mohit.dimplex.data.HeaterStore
 import com.mohit.dimplex.data.Settings
+import com.mohit.dimplex.hub.HubLog
+import com.mohit.dimplex.hub.HubRuntime
 
 class DimplexApp : Application() {
     lateinit var db: AppDb
@@ -15,6 +17,8 @@ class DimplexApp : Application() {
         private set
     lateinit var controller: HeaterController
         private set
+    lateinit var hub: HubRuntime
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -22,6 +26,8 @@ class DimplexApp : Application() {
         heaters = HeaterStore(this)
         settings = Settings(this)
         controller = HeaterController(this, db, heaters, settings)
+        HubLog.install(db) { settings.hubId }
+        hub = HubRuntime(this)
     }
 }
 
