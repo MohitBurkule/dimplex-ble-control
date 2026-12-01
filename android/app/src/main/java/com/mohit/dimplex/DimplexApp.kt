@@ -61,3 +61,5 @@ class DimplexApp : Application() {
         remote.stop()
     }
 }
+
+val android.content.Context.app: DimplexApp get() = applicationContext as DimplexApp
