@@ -18,6 +18,7 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.mohit.dimplex.app
 import com.mohit.dimplex.ble.RssiScanner
+import com.mohit.dimplex.data.TelemetrySample
 import com.mohit.dimplex.hub.HubServer
 import com.mohit.dimplex.ui.MainActivity
 import kotlinx.coroutines.Job
@@ -33,6 +34,8 @@ class TrackerService : LifecycleService() {
     /** heaterId -> earliest time we try it again after failures (exponential backoff). */
     private val nextTry = HashMap<String, Long>()
     private var hub: HubServer? = null
+    /** Multi-hub ownership refresh (every 2 minutes) while hub mode is on. */
+    private var ownerJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var pollText = "Starting…"
@@ -52,9 +55,31 @@ class TrackerService : LifecycleService() {
         }
         lifecycleScope.launch {
             while (true) {
-                val week = System.currentTimeMillis() - 30L * 24 * 3600 * 1000
-                app.db.readings().prune(week); app.db.rssi().prune(week)
-                delay(6 * 3600 * 1000L)
+                val now = System.currentTimeMillis()
+                val month = now - 30L * 24 * 3600 * 1000
+                app.db.readings().prune(month); app.db.rssi().prune(month)
+                app.db.events().prune(month); app.db.telemetry().prune(month)
+                delay(24 * 3600 * 1000L)
+            }
+        }
+        lifecycleScope.launch {
+            while (true) {
+                runCatching {
+                    val info = app.cluster.localInfo()
+                    app.db.telemetry().insert(
+                        TelemetrySample(
+                            ts = System.currentTimeMillis(),
+                            hubId = info.hubId,
+                            batteryPct = info.battery.percent,
+                            charging = info.battery.charging,
+                            wifiRssi = info.wifi.rssiDbm,
+                            linkMbps = info.wifi.linkMbps,
+                            tailscaleUp = info.network.tailscaleUp,
+                            freeMb = info.memory.freeMb.toInt(),
+                        )
+                    )
+                }
+                delay(5 * 60_000L)
             }
         }
         startPolling()
@@ -74,8 +99,10 @@ class TrackerService : LifecycleService() {
         pollJob?.cancel()
         pollJob = lifecycleScope.launch {
             while (true) {
+                // With hub mode on, wait for the first ownership evaluation so we only poll heaters we own.
+                if (app.settings.hubEnabled) app.cluster.awaitReady()
                 val now = System.currentTimeMillis()
-                app.controller.pollAll(skip = { (nextTry[it.id] ?: 0) > now })
+                app.controller.pollAll(skip = { (nextTry[it.id] ?: 0) > now || !app.cluster.ownsLocally(it.id) })
                 val st = app.controller.status.value
                 for (h in app.heaters.list.value) {
                     val f = st[h.id]?.failures ?: 0
@@ -97,11 +124,20 @@ class TrackerService : LifecycleService() {
         if (s.hubEnabled) {
             acquireLocks()
             hub = HubServer(this, s.hubPort, s.hubToken).also { it.start(lifecycleScope) }
+            ownerJob?.cancel()
+            ownerJob = lifecycleScope.launch {
+                while (true) {
+                    runCatching { app.cluster.refresh() }
+                    delay(OWNERSHIP_INTERVAL_MS)
+                }
+            }
         }
         update(pollText)
     }
 
     private fun stopHub() {
+        ownerJob?.cancel()
+        ownerJob = null
         hub?.stop()
         hub = null
         runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
@@ -146,6 +182,7 @@ class TrackerService : LifecycleService() {
         const val NOTIF_ID = 1
         const val ACTION_REFRESH = "com.mohit.dimplex.service.REFRESH"
         const val ACTION_HUB = "com.mohit.dimplex.service.HUB"
+        private const val OWNERSHIP_INTERVAL_MS = 2 * 60_000L
 
         fun createChannel(ctx: Context) {
             ctx.getSystemService(NotificationManager::class.java)

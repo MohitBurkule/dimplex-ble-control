@@ -37,6 +37,31 @@ Heaters accept one BLE connection at a time, so close this app on the other phon
 tracking service off): the hub must be the only client. Commands from the page and the hub's polling share
 one queue, so they never collide with each other.
 
+**Telemetry.** `GET /api/hub` reports the hub's battery (level, charging, plug type, temperature), Wi-Fi
+(SSID, dBm, link speed; SSID shows `<unknown>` without location permission), Tailscale state and address,
+uptime, app version, free memory and per-heater link health. The page shows this as a *Hubs* card for every
+hub; Settings shows it for this phone. Every 5 minutes a snapshot is stored (battery, Wi-Fi dBm, Tailscale up,
+free RAM) and served by `GET /api/telemetry?hours=24`.
+
+**Logs.** Every BLE connect, disconnect, failed read/write and per-poll summary, every HTTP request
+(method, path, status, remote IP, ms), every command, hub start/stop, settings change, peer result and owner
+change is written to a local event log, kept 30 days. `GET /api/logs?since=<unix>&level=&category=&limit=500`
+returns it; the page shows the last 100 with a category filter. The CSV export includes events and telemetry.
+
+**Several hubs.** Heaters accept one connection, so exactly one hub may talk to each heater:
+
+1. Use the same **Hub token** on every hub. On each hub list the others under **Peer hubs**
+   (`http://<tailscale-name-or-100.x.y.z>:8080`, one per line). Each hub can be opened in a browser and
+   shows the status of all hubs.
+2. Ownership, re-evaluated every 2 minutes on every hub with the same result: a manual **owner override**
+   per heater (hub name or id) wins; otherwise the hub with the strongest RSSI seen in the last 30 minutes
+   owns it (ties: lowest hub id). A peer not heard from for over 3 minutes is ignored, so a partitioned hub
+   keeps only the heaters it sees. A heater nobody sees goes to the lowest reachable hub id. Failed connections
+   back off exponentially.
+3. A hub only polls heaters it owns. `GET /api/status` on any hub merges all heaters: the others show their
+   owner's data (cached 30 s) and are marked `stale` if the owner is unreachable. Commands sent to a non-owned
+   heater are relayed to the owner, never run locally.
+
 ## Heater simulator (test without hardware)
 `sim/heater_sim.py` turns a Linux laptop into a fake heater over BLE, speaking the same protocol
 (modes, Eco/Manual by setpoint, timer schedule + "off" schedule, element demand, room temperature

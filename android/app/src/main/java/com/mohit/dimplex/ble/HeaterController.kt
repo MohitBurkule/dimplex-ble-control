@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.mohit.dimplex.data.AppDb
+import com.mohit.dimplex.data.EventLog
 import com.mohit.dimplex.data.HeaterConfig
 import com.mohit.dimplex.data.HeaterStore
 import com.mohit.dimplex.data.Reading
@@ -23,6 +24,9 @@ data class LinkStatus(
     /** Heater clock (epoch ms, local zone) and the phone time when it was read. */
     val clock: Long? = null, val clockReadAt: Long? = null,
     val preemptive: Boolean? = null, val openWindow: Boolean? = null,
+    /** Health counters for hub telemetry: last success / failure (epoch ms), totals since app start. */
+    val lastOkTs: Long? = null, val lastErrorTs: Long? = null, val lastErrorMsg: String? = null,
+    val okCount: Int = 0, val failCount: Int = 0,
 )
 
 /**
@@ -51,19 +55,32 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
             for (attempt in 0 until 3) {
                 if (attempt > 0) delay(1_000L * attempt * attempt + 500)
                 val s = try { GattSession.open(ctx, device) } catch (e: CancellationException) { throw e } catch (e: Throwable) {
-                    last = e; Log.w(TAG, "${h.label}: connect attempt ${attempt + 1} failed: ${e.message}"); continue
+                    last = e
+                    Log.w(TAG, "${h.label}: connect attempt ${attempt + 1} failed: ${e.message}")
+                    EventLog.log("WARN", "BLE", "connect attempt ${attempt + 1} failed: ${e.message}", h.label)
+                    continue
                 }
+                EventLog.log("INFO", "BLE", "connected (attempt ${attempt + 1})", h.label)
                 try {
                     val r = block(s)
-                    setStatus(h.id) { it.copy(lastError = null, failures = 0) }
+                    val now = System.currentTimeMillis()
+                    setStatus(h.id) { it.copy(lastError = null, failures = 0, lastOkTs = now, okCount = it.okCount + 1) }
                     return@withLock r
                 } finally {
                     s.close()
+                    EventLog.log("INFO", "BLE", "disconnected", h.label)
                 }
             }
             throw last ?: GattException("connect failed")
         } catch (e: Throwable) {
-            if (e !is CancellationException) setStatus(h.id) { it.copy(lastError = e.message ?: e.javaClass.simpleName, failures = it.failures + 1) }
+            if (e !is CancellationException) {
+                val now = System.currentTimeMillis()
+                val msg = e.message ?: e.javaClass.simpleName
+                setStatus(h.id) {
+                    it.copy(lastError = msg, failures = it.failures + 1, lastErrorTs = now, lastErrorMsg = msg, failCount = it.failCount + 1)
+                }
+                EventLog.log("WARN", "BLE", "operation failed: $msg", h.label)
+            }
             throw e
         } finally {
             setStatus(h.id) { it.copy(busy = false) }
@@ -72,18 +89,20 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
 
     /** Read everything of interest from an open session and persist it. */
     private suspend fun readAll(h: HeaterConfig, s: GattSession): Reading {
-        suspend fun <T> opt(f: suspend () -> T): T? = try { f() } catch (e: CancellationException) { throw e } catch (e: Exception) {
-            Log.w(TAG, "${h.label}: ${e.message}"); null
+        suspend fun <T> opt(what: String, f: suspend () -> T): T? = try { f() } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            Log.w(TAG, "${h.label}: $what: ${e.message}")
+            EventLog.log("WARN", "BLE", "$what read failed: ${e.message}", h.label)
+            null
         }
         if (_status.value[h.id]?.model == null) {
-            val m = opt { Dimplex.model(s.read(Dimplex.MODEL)) }
+            val m = opt("model") { Dimplex.model(s.read(Dimplex.MODEL)) }
             setStatus(h.id) { it.copy(model = m) }
         }
-        val mode = opt { Dimplex.u8(s.read(Dimplex.HEATING_MODE), 0) }
-        val sp = opt { Dimplex.le16(s.read(Dimplex.TARGET_TEMP)) }
-        val room = opt { s.write(Dimplex.ROOM_TEMP, Dimplex.ROOM_TEMP_REQ); Dimplex.roomTemp(s.read(Dimplex.ROOM_TEMP)) }
+        val mode = opt("mode") { Dimplex.u8(s.read(Dimplex.HEATING_MODE), 0) }
+        val sp = opt("setpoint") { Dimplex.le16(s.read(Dimplex.TARGET_TEMP)) }
+        val room = opt("room temp") { s.write(Dimplex.ROOM_TEMP, Dimplex.ROOM_TEMP_REQ); Dimplex.roomTemp(s.read(Dimplex.ROOM_TEMP)) }
         // Elements 1..2 reply [n, active, demand%]
-        val elems = opt {
+        val elems = opt("elements") {
             (1..2).mapNotNull { n ->
                 s.write(Dimplex.ELEMENT_STATE, Dimplex.elementReq(n))
                 val r = s.read(Dimplex.ELEMENT_STATE)
@@ -91,27 +110,32 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
             }
         }
         val heating = elems?.any { it.first }
-        val rated = opt { Dimplex.le16(s.read(Dimplex.POWER_LOADING)) }
+        val rated = opt("rated power") { Dimplex.le16(s.read(Dimplex.POWER_LOADING)) }
         val watts = if (rated != null && elems != null) rated * (elems.filter { it.first }.maxOfOrNull { it.second } ?: 0) / 100 else null
-        val off = mode == Dimplex.MODE_TIMER && (opt {
+        val off = mode == Dimplex.MODE_TIMER && (opt("schedule") {
             s.write(Dimplex.SCHEDULE, Dimplex.scheduleReadCmd(0)); kotlinx.coroutines.delay(400)
             Dimplex.isOffSchedule(s.read(Dimplex.SCHEDULE))
         } ?: false)
-        val err = opt { Dimplex.u8(s.read(Dimplex.ERROR), 0) }
-        val clock = opt { Dimplex.clock(s.read(Dimplex.CLOCK)) }
-        val pre = opt { Dimplex.u8(s.read(Dimplex.PREEMPTIVE), 0)?.let { it != 0 } }
-        val owd = opt { Dimplex.u8(s.read(Dimplex.OPEN_WINDOW), 0)?.let { it != 0 } }
+        val err = opt("error code") { Dimplex.u8(s.read(Dimplex.ERROR), 0) }
+        val clock = opt("clock") { Dimplex.clock(s.read(Dimplex.CLOCK)) }
+        val pre = opt("preemptive") { Dimplex.u8(s.read(Dimplex.PREEMPTIVE), 0)?.let { it != 0 } }
+        val owd = opt("open window") { Dimplex.u8(s.read(Dimplex.OPEN_WINDOW), 0)?.let { it != 0 } }
         val readAt = System.currentTimeMillis()
         setStatus(h.id) { it.copy(clock = clock, clockReadAt = readAt, preemptive = pre, openWindow = owd) }
         if (settings.autoSyncClock && (clock == null || kotlin.math.abs(clock - readAt) > 2 * 60_000)) {
-            opt { s.write(Dimplex.CLOCK, Dimplex.clockCmd()); Dimplex.clock(s.read(Dimplex.CLOCK)) }?.let { c ->
+            opt("clock sync") { s.write(Dimplex.CLOCK, Dimplex.clockCmd()); Dimplex.clock(s.read(Dimplex.CLOCK)) }?.let { c ->
                 setStatus(h.id) { it.copy(clock = c, clockReadAt = System.currentTimeMillis()) }
             }
         }
-        opt { s.rssi() }?.let { db.rssi().insert(RssiSample(heaterId = h.id, ts = System.currentTimeMillis(), rssi = it, source = "conn")) }
+        opt("rssi") { s.rssi() }?.let { db.rssi().insert(RssiSample(heaterId = h.id, ts = System.currentTimeMillis(), rssi = it, source = "conn")) }
         if (mode == null && sp == null && room == null) throw GattException("no data read (not paired?)")
-        val r = Reading(heaterId = h.id, ts = System.currentTimeMillis(), mode = mode, setpoint = sp, roomTemp = room, heating = heating, error = err, watts = watts, off = off)
+        val r = Reading(
+            heaterId = h.id, ts = System.currentTimeMillis(), mode = mode, setpoint = sp, roomTemp = room,
+            heating = heating, error = err, watts = watts, off = off, hubId = settings.hubId,
+        )
         db.readings().insert(r)
+        val summary = "room=${room ?: "?"} mode=${mode?.let { Dimplex.modeName(it) } ?: "?"} heating=${heating ?: "?"} watts=${watts ?: "?"}"
+        EventLog.log("INFO", "BLE", "read ok: $summary", h.label)
         broadcastState(h, r)
         return r
     }

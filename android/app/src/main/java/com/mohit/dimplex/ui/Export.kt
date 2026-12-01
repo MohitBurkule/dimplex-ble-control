@@ -53,26 +53,64 @@ fun ExportButton(heaterId: String?) {
 
 private fun csv(s: String) = if (s.any { it == ',' || it == '"' || it == '\n' }) "\"" + s.replace("\"", "\"\"") + "\"" else s
 
+/** One header for every row type; a row fills only the columns that apply to it. */
+private val CSV_COLUMNS = listOf(
+    "type", "time", "hubId", "heater", "mode", "setpoint", "roomTemp", "heating", "watts", "error", "rssi", "rssiSource",
+    "level", "category", "message", "batteryPct", "charging", "wifiRssi", "linkMbps", "tailscaleUp", "freeMb",
+)
+
+/**
+ * CSV of readings, RSSI, events and telemetry. With a heater id only that heater's readings, RSSI and
+ * events are written; telemetry is hub-wide and only included in the all-heaters export.
+ */
 private suspend fun exportCsv(ctx: Context, uri: Uri, id: String?): Int {
     val app = ctx.app
     val labels = app.heaters.list.value.associate { it.id to it.label }
+    val label = id?.let { labels[it] }
     val fmt = DateTimeFormatter.ISO_OFFSET_DATE_TIME.withZone(ZoneId.systemDefault())
     fun t(ts: Long) = fmt.format(Instant.ofEpochMilli(ts))
     val readings = app.db.readings().all(id)
     val rssi = app.db.rssi().all(id)
+    val events = app.db.events().all().filter { id == null || it.heater == label }
+    val telemetry = if (id == null) app.db.telemetry().all() else emptyList()
     val out = ctx.contentResolver.openOutputStream(uri) ?: throw IllegalStateException("cannot open file")
     out.bufferedWriter().use { w ->
-        w.write("type,time,heater,mode,setpoint,roomTemp,heating,watts,error,rssi,rssiSource\n")
+        w.write(CSV_COLUMNS.joinToString(",") + "\n")
+        fun row(vararg kv: Pair<String, String>) {
+            val m = kv.toMap()
+            w.write(CSV_COLUMNS.joinToString(",") { csv(m[it] ?: "") })
+            w.write("\n")
+        }
         for (r in readings) {
             val mode = if (r.off) "Off" else if (r.mode == null) "" else Dimplex.modeName(r.mode)
-            w.write(listOf("reading", t(r.ts), csv(labels[r.heaterId] ?: r.heaterId), mode, r.setpoint?.toString() ?: "",
-                r.roomTemp?.toString() ?: "", r.heating?.toString() ?: "", r.watts?.toString() ?: "", r.error?.toString() ?: "", "", "").joinToString(","))
-            w.write("\n")
+            row(
+                "type" to "reading", "time" to t(r.ts), "hubId" to r.hubId,
+                "heater" to (labels[r.heaterId] ?: r.heaterId), "mode" to mode,
+                "setpoint" to (r.setpoint?.toString() ?: ""), "roomTemp" to (r.roomTemp?.toString() ?: ""),
+                "heating" to (r.heating?.toString() ?: ""), "watts" to (r.watts?.toString() ?: ""),
+                "error" to (r.error?.toString() ?: ""),
+            )
         }
         for (r in rssi) {
-            w.write(listOf("rssi", t(r.ts), csv(labels[r.heaterId] ?: r.heaterId), "", "", "", "", "", "", r.rssi.toString(), r.source).joinToString(","))
-            w.write("\n")
+            row(
+                "type" to "rssi", "time" to t(r.ts), "heater" to (labels[r.heaterId] ?: r.heaterId),
+                "rssi" to r.rssi.toString(), "rssiSource" to r.source,
+            )
+        }
+        for (e in events) {
+            row(
+                "type" to "event", "time" to t(e.ts), "hubId" to e.hubId, "heater" to (e.heater ?: ""),
+                "level" to e.level, "category" to e.category, "message" to e.message,
+            )
+        }
+        for (x in telemetry) {
+            row(
+                "type" to "telemetry", "time" to t(x.ts), "hubId" to x.hubId,
+                "batteryPct" to (x.batteryPct?.toString() ?: ""), "charging" to (x.charging?.toString() ?: ""),
+                "wifiRssi" to (x.wifiRssi?.toString() ?: ""), "linkMbps" to (x.linkMbps?.toString() ?: ""),
+                "tailscaleUp" to (x.tailscaleUp?.toString() ?: ""), "freeMb" to (x.freeMb?.toString() ?: ""),
+            )
         }
     }
-    return readings.size + rssi.size
+    return readings.size + rssi.size + events.size + telemetry.size
 }

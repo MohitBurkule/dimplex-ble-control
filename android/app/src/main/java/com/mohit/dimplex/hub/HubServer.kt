@@ -1,10 +1,11 @@
 package com.mohit.dimplex.hub
 
-import android.os.Build
 import android.content.Context
 import android.util.Log
 import com.mohit.dimplex.app
 import com.mohit.dimplex.ble.Dimplex
+import com.mohit.dimplex.data.EventLog
+import com.mohit.dimplex.data.HeaterConfig
 import com.mohit.dimplex.data.Reading
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -12,7 +13,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -31,39 +31,6 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 
-@Serializable
-private data class ReadingDto(
-    val ts: Long,
-    val mode: String,
-    val target: Int?,
-    val room: Double?,
-    val heating: Boolean?,
-    val watts: Int?,
-    val rssi: Int?,
-)
-
-@Serializable
-private data class HeaterStatusDto(
-    val label: String,
-    val reading: ReadingDto?,
-    val error: String?,
-    val age: Long?,
-    val avg24: Double?,
-)
-
-@Serializable
-private data class StatusDto(val hub: String, val interval: Int, val heaters: List<HeaterStatusDto>)
-
-@Serializable
-private data class HistoryDto(
-    val ts: Long,
-    val mode: String,
-    val target: Int?,
-    val room: Double?,
-    val heating: Boolean?,
-    val rssi: Int?,
-)
-
 /**
  * Minimal HTTP/1.1 server for "hub mode": the spare phone owns the BLE links and serves the same page
  * and JSON API as cli/hub.py, so another phone's browser can control the heaters over Wi-Fi/Tailscale.
@@ -71,7 +38,8 @@ private data class HistoryDto(
  * Plain java.net.ServerSocket + one coroutine per connection (no new dependencies). Every BLE action is
  * executed through [com.mohit.dimplex.ble.HeaterController], which serialises on the process-wide
  * [com.mohit.dimplex.ble.BleLock] mutex shared with TrackerService's polling loop, so a command and a
- * poll never overlap on a heater.
+ * poll never overlap on a heater. Heaters owned by another hub are never touched here: their commands are
+ * relayed to the owner (see [HubCluster]).
  */
 class HubServer(private val ctx: Context, private val port: Int, private val token: String) {
     private val app = ctx.app
@@ -87,10 +55,13 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
                 ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress("0.0.0.0", port)) }
             } catch (e: Exception) {
                 Log.e(TAG, "cannot bind port $port: ${e.message}")
+                EventLog.log("ERROR", "HUB", "cannot bind port $port: ${e.message}")
                 return@launch
             }
             socket = ss
+            app.cluster.hubStartedAt = System.currentTimeMillis()
             Log.i(TAG, "hub listening on 0.0.0.0:$port")
+            EventLog.log("INFO", "HUB", "hub started on port $port")
             try {
                 while (isActive) {
                     val client = try { ss.accept() } catch (e: Exception) { break }
@@ -104,8 +75,10 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
     }
 
     fun stop() {
+        if (job != null) EventLog.log("INFO", "HUB", "hub stopped")
         job?.cancel()
         job = null
+        app.cluster.hubStartedAt = 0L
         runCatching { socket?.close() }
         socket = null
     }
@@ -116,6 +89,7 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         val query: Map<String, String>,
         val headers: Map<String, String>,
         val body: ByteArray,
+        val remote: String,
     )
 
     private class Response(val status: Int, val type: String, val body: ByteArray)
@@ -124,7 +98,9 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         try {
             client.use { s ->
                 s.soTimeout = 20_000
-                val req = readRequest(s.getInputStream()) ?: return@use
+                val remote = s.inetAddress?.hostAddress ?: "?"
+                val req = readRequest(s.getInputStream(), remote) ?: return@use
+                val t0 = System.currentTimeMillis()
                 val res = try {
                     routeNow(req)
                 } catch (e: CancellationException) {
@@ -134,6 +110,14 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
                     text(500, "internal error: ${e.message}")
                 }
                 writeResponse(s.getOutputStream(), res)
+                val ms = System.currentTimeMillis() - t0
+                val level = when {
+                    res.status >= 500 -> "ERROR"
+                    res.status >= 400 -> "WARN"
+                    else -> "INFO"
+                }
+                // Path only: the query string can carry the token.
+                EventLog.log(level, "HTTP", "${req.method} ${req.path} ${res.status} ${ms}ms from ${req.remote}")
             }
         } catch (e: CancellationException) {
             throw e
@@ -142,7 +126,7 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         }
     }
 
-    private fun readRequest(input: InputStream): Request? {
+    private fun readRequest(input: InputStream, remote: String): Request? {
         val line = readLine(input) ?: return null
         val parts = line.split(' ')
         if (parts.size < 2) return null
@@ -166,7 +150,7 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         val qi = target.indexOf('?')
         val path = if (qi >= 0) target.substring(0, qi) else target
         val query = if (qi >= 0) parseQuery(target.substring(qi + 1)) else emptyMap()
-        return Request(method, path, query, headers, if (off == body.size) body else body.copyOf(off))
+        return Request(method, path, query, headers, if (off == body.size) body else body.copyOf(off), remote)
     }
 
     /** One CRLF/LF-terminated header line, decoded as UTF-8; null on EOF before any byte. */
@@ -195,9 +179,15 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         if (r.path.startsWith("/api/") && !authorized(r)) return text(401, "unauthorized")
         return when {
             r.method == "GET" && (r.path == "/" || r.path == "/index.html") ->
-                Response(200, "text/html; charset=utf-8", PAGE.toByteArray(StandardCharsets.UTF_8))
-            r.method == "GET" && r.path == "/api/status" -> jsonResponse(statusJson())
+                Response(200, "text/html; charset=utf-8", HUB_PAGE.toByteArray(StandardCharsets.UTF_8))
+            r.method == "GET" && r.path == "/api/status" -> jsonResponse(statusJson(local = r.query["local"] == "1"))
+            r.method == "GET" && r.path == "/api/hub" ->
+                jsonResponse(json.encodeToString(HubInfo.serializer(), app.cluster.localInfo()))
+            r.method == "GET" && r.path == "/api/hubs" ->
+                jsonResponse(json.encodeToString(ListSerializer(HubEntryDto.serializer()), app.cluster.hubList()))
             r.method == "GET" && r.path == "/api/history" -> history(r.query)
+            r.method == "GET" && r.path == "/api/logs" -> logs(r.query)
+            r.method == "GET" && r.path == "/api/telemetry" -> telemetry(r.query)
             r.method == "POST" && r.path.startsWith("/api/heater/") -> act(r)
             else -> text(404, "not found")
         }
@@ -210,33 +200,80 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         return r.query["token"] == token
     }
 
-    private suspend fun statusJson(): String {
+    /**
+     * Merged view of all heaters. Heaters this hub owns come from the local database; the others come
+     * from their owner's own view (cached 30 s), or from local data marked stale if the owner is down.
+     * [local] = true returns only this hub's data (used by peers, so views never recurse).
+     */
+    private suspend fun statusJson(local: Boolean): String {
         val nowMs = System.currentTimeMillis()
+        val self = app.settings.hubId
+        val selfName = app.settings.hubName
+        val merge = !local && app.settings.hubEnabled
+        val owners = app.cluster.owners.value
         val list = app.heaters.list.value.map { h ->
             val r = app.db.readings().latest(h.id)
-            HeaterStatusDto(
+            val owner = owners[h.id]
+            val own = HeaterStatusDto(
                 label = h.label,
+                address = h.id,
                 reading = r?.let { readingDto(it, app.db.rssi().latestRssi(h.id)) },
                 error = app.controller.status.value[h.id]?.lastError,
                 age = r?.let { (nowMs - it.ts) / 1000 },
                 avg24 = app.db.readings().avgRoomTempFor(h.id, nowMs - 86_400_000L),
+                ownerHubId = owner?.hubId ?: self,
+                ownerHubName = owner?.hubName ?: selfName,
+                stale = false,
             )
+            if (!merge || owner == null || owner.hubId == self) {
+                own
+            } else {
+                val entry = app.cluster.peerStatus(owner.hubId)?.firstOrNull { it.address.equals(h.id, ignoreCase = true) }
+                if (entry != null) {
+                    entry.copy(label = h.label, address = h.id, ownerHubId = owner.hubId, ownerHubName = owner.hubName, stale = false)
+                } else {
+                    own.copy(stale = true)
+                }
+            }
         }
-        return json.encodeToString(StatusDto.serializer(), StatusDto(hubName(), app.settings.pollSeconds, list))
+        return json.encodeToString(StatusDto.serializer(), StatusDto(selfName, app.settings.pollSeconds, list))
     }
 
     private suspend fun history(q: Map<String, String>): Response {
         val label = q["heater"] ?: ""
         val h = app.heaters.byLabel(label) ?: return text(404, "unknown heater $label")
         val hours = q["hours"]?.toDoubleOrNull() ?: 24.0
+        val hubFilter = q["hubId"]?.takeIf { it.isNotBlank() }
         val since = System.currentTimeMillis() - (hours * 3_600_000.0).toLong()
-        val readings = app.db.readings().since(h.id, since)
+        val readings = app.db.readings().since(h.id, since).filter { hubFilter == null || it.hubId == hubFilter }
         val rssi = app.db.rssi().since(h.id, since)
         val rows = readings.map { r ->
             val near = rssi.minByOrNull { kotlin.math.abs(it.ts - r.ts) }
-            HistoryDto(r.ts / 1000, modeString(r), r.setpoint, r.roomTemp, r.heating, near?.rssi)
+            HistoryDto(r.ts / 1000, modeString(r), r.setpoint, r.roomTemp, r.heating, near?.rssi, r.hubId)
         }
         return jsonResponse(json.encodeToString(ListSerializer(HistoryDto.serializer()), rows))
+    }
+
+    /** GET /api/logs?since=<unix seconds>&level=&category=&limit=500, newest first. */
+    private suspend fun logs(q: Map<String, String>): Response {
+        val since = (q["since"]?.toLongOrNull() ?: 0L) * 1000L
+        val level = q["level"]?.takeIf { it.isNotBlank() }?.uppercase()
+        val category = q["category"]?.takeIf { it.isNotBlank() }?.uppercase()
+        val limit = (q["limit"]?.toIntOrNull() ?: 500).coerceIn(1, 5000)
+        val rows = app.db.events().query(since, level, category, limit).map {
+            EventDto(it.ts / 1000L, it.hubId, it.level, it.category, it.heater, it.message)
+        }
+        return jsonResponse(json.encodeToString(ListSerializer(EventDto.serializer()), rows))
+    }
+
+    /** GET /api/telemetry?hours=24: this hub's 5-minute snapshots. */
+    private suspend fun telemetry(q: Map<String, String>): Response {
+        val hours = q["hours"]?.toDoubleOrNull() ?: 24.0
+        val since = System.currentTimeMillis() - (hours * 3_600_000.0).toLong()
+        val rows = app.db.telemetry().since(since).map {
+            TelemetryDto(it.ts / 1000L, it.hubId, it.batteryPct, it.charging, it.wifiRssi, it.linkMbps, it.tailscaleUp, it.freeMb)
+        }
+        return jsonResponse(json.encodeToString(ListSerializer(TelemetryDto.serializer()), rows))
     }
 
     private suspend fun act(r: Request): Response {
@@ -246,20 +283,25 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         val label = decode(rest.substring(0, slash))
         val what = rest.substring(slash + 1)
         val h = app.heaters.byLabel(label) ?: return text(404, "unknown heater $label")
+        if (app.settings.hubEnabled && !app.cluster.ownsLocally(h.id)) return forwardCommand(r, h)
+
         val body = runCatching {
             json.parseToJsonElement(String(r.body, StandardCharsets.UTF_8)).jsonObject
         }.getOrDefault(JsonObject(emptyMap()))
         fun field(name: String): JsonPrimitive? = runCatching { body[name]?.jsonPrimitive }.getOrNull()
+        var detail = what
         try {
             when (what) {
                 "temp" -> {
                     val t = field("temp")?.intOrNull ?: return text(400, "temp required")
                     if (t !in Dimplex.MIN_TEMP..Dimplex.MAX_TEMP)
                         return text(400, "temp must be ${Dimplex.MIN_TEMP}-${Dimplex.MAX_TEMP}")
+                    detail = "temp $t"
                     app.controller.setTemp(h, t)
                 }
                 "mode" -> {
                     val m = field("mode")?.content?.trim()?.lowercase()
+                    detail = "mode $m"
                     when (m) {
                         "off" -> app.controller.off(h)
                         "timer", "manual", "eco", "frost" -> app.controller.setMode(h, Dimplex.modeFromName(m)!!)
@@ -272,13 +314,27 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            EventLog.log("ERROR", "COMMAND", "${r.remote}: $detail failed: ${e.message}", h.label)
             return text(502, e.message ?: "ble error")
         }
-        return jsonResponse(statusJson())
+        EventLog.log("INFO", "COMMAND", "${r.remote}: $detail ok", h.label)
+        return jsonResponse(statusJson(local = false))
+    }
+
+    /** Relay a command for a heater another hub owns. A relayed request is never relayed again. */
+    private suspend fun forwardCommand(r: Request, h: HeaterConfig): Response {
+        if (r.headers.containsKey(FORWARDED_HEADER)) return text(409, "${h.label} is not owned by this hub")
+        val owner = app.cluster.ownerOf(h.id) ?: return text(503, "no hub owns ${h.label} yet")
+        val relayed = app.cluster.forward(owner.hubId, r.path, r.body)
+            ?: return text(503, "owner ${owner.hubName} is unreachable").also {
+                EventLog.log("WARN", "COMMAND", "${r.remote}: ${r.path} not forwarded, ${owner.hubName} unreachable", h.label)
+            }
+        EventLog.log("INFO", "COMMAND", "${r.remote}: ${r.path} relayed to ${owner.hubName}, HTTP ${relayed.first}", h.label)
+        return Response(relayed.first, "application/json; charset=utf-8", relayed.second)
     }
 
     private fun readingDto(r: Reading, rssi: Int?) =
-        ReadingDto(r.ts / 1000, modeString(r), r.setpoint, r.roomTemp, r.heating, r.watts, rssi)
+        ReadingDto(r.ts / 1000, modeString(r), r.setpoint, r.roomTemp, r.heating, r.watts, rssi, r.hubId)
 
     /** mode strings match cli/hub.py: "off" is the off-schedule detected while in Timer. */
     private fun modeString(r: Reading): String = when {
@@ -286,8 +342,6 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         r.mode == null -> "?"
         else -> Dimplex.modeName(r.mode).lowercase()
     }
-
-    private fun hubName(): String = Build.MODEL?.takeIf { it.isNotBlank() } ?: "android"
 
     private fun jsonResponse(s: String) = Response(200, "application/json", s.toByteArray(StandardCharsets.UTF_8))
 
@@ -309,13 +363,16 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         400 -> "Bad Request"
         401 -> "Unauthorized"
         404 -> "Not Found"
+        409 -> "Conflict"
         500 -> "Internal Server Error"
         502 -> "Bad Gateway"
+        503 -> "Service Unavailable"
         else -> "Error"
     }
 
     companion object {
         const val TAG = "DimplexHub"
+        private const val FORWARDED_HEADER = "x-dimplex-forwarded"
     }
 }
 
@@ -338,31 +395,3 @@ fun hubUrls(port: Int): List<String> {
 }
 
 
-/** The page served at "/", copied from PAGE in cli/hub.py (plus the ?token pass-through). */
-private val PAGE = """<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Heaters</title><style>
-body{font-family:system-ui,sans-serif;margin:0;padding:12px;background:#f4f4f2;color:#222}
-@media(prefers-color-scheme:dark){body{background:#151515;color:#eee}.c{background:#232323!important}}
-.c{background:#fff;border-radius:12px;padding:14px;margin-bottom:12px}
-h2{margin:0 0 4px;font-size:1.2em}.big{font-size:2.2em;font-weight:600}.m{opacity:.7;font-size:.9em}
-button{font-size:1em;padding:8px 12px;margin:4px 4px 0 0;border-radius:8px;border:1px solid #888;background:none;color:inherit}
-button.on{background:#2b6cb0;color:#fff;border-color:#2b6cb0}.err{color:#c53030}</style></head><body>
-<div id=h></div><p class=m id=u></p><script>
-const TK=new URLSearchParams(location.search).get('token');
-const A=u=>TK?u+(u.includes('?')?'&':'?')+'token='+encodeURIComponent(TK):u;
-const M={1:'timer',2:'manual',3:'eco',4:'frost'};
-async function post(l,p,b){await fetch(A(`/api/heater/${'$'}{encodeURIComponent(l)}/${'$'}{p}`),{method:'POST',body:JSON.stringify(b||{})});load()}
-async function load(){const s=await (await fetch(A('/api/status'))).json();
-document.getElementById('h').innerHTML=s.heaters.map(x=>{const r=x.reading||{};const mode=r.mode||'?';
-const btn=(m,t)=>`<button class="${'$'}{mode==m?'on':''}" onclick="post('${'$'}{x.label}','mode',{mode:'${'$'}{m}'})">${'$'}{t}</button>`;
-return `<div class=c><h2>${'$'}{x.label}</h2>
-<div class=big>${'$'}{r.room!=null?r.room.toFixed(1)+'°C':'–'}</div>
-<div class=m>avg 24h ${'$'}{x.avg24!=null?x.avg24.toFixed(1)+'°C':'–'} · ${'$'}{mode=='off'?'Off':'target '+(r.target??'?')+'°C · '+mode}
-${'$'}{r.heating?' · <b>heating</b> ~'+(r.watts||0)+' W':''}</div>
-<div class=m>${'$'}{x.age!=null?'updated '+Math.round(x.age/60)+' min ago':''} ${'$'}{x.error?'<span class=err>'+x.error+'</span>':''}</div>
-<button onclick="post('${'$'}{x.label}','temp',{temp:${'$'}{(r.target||18)}-1})">−</button>
-<button onclick="post('${'$'}{x.label}','temp',{temp:${'$'}{(r.target||18)}+1})">+</button>
-${'$'}{btn('manual','Manual')}${'$'}{btn('eco','Eco')}${'$'}{btn('frost','Frost')}${'$'}{btn('off','Off')}
-<button onclick="post('${'$'}{x.label}','refresh')">↻</button></div>`}).join('');
-document.getElementById('u').textContent='hub '+s.hub+' · polled every '+s.interval+'s'}
-load();setInterval(load,15000)</script></body></html>"""

@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +36,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.mohit.dimplex.app
+import com.mohit.dimplex.data.Settings
 import com.mohit.dimplex.hub.hubUrls
 import com.mohit.dimplex.service.TrackerService
 
@@ -53,6 +55,9 @@ fun SettingsScreen(nav: NavController) {
     var hub by remember { mutableStateOf(s.hubEnabled) }
     var hubPort by remember { mutableStateOf(s.hubPort.toString()) }
     var hubToken by remember { mutableStateOf(s.hubToken) }
+    var hubNameText by remember { mutableStateOf(s.hubName) }
+    var peers by remember { mutableStateOf(s.peerHubs) }
+    val heaters by ctx.app.heaters.list.collectAsState()
 
     Scaffold(topBar = {
         TopAppBar(title = { Text("Settings") },
@@ -88,12 +93,21 @@ fun SettingsScreen(nav: NavController) {
                 if (v != null && v in 1024..65535 && v != s.hubPort) { s.hubPort = v; if (hub) TrackerService.reloadHub(ctx) }
             }, label = { Text("Hub port (1024–65535)") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(hubToken, { hubToken = it; s.hubToken = it }, label = { Text("Hub token (empty = no auth)") },
+            OutlinedTextField(hubToken, { hubToken = it; s.hubToken = it }, label = { Text("Hub token (empty = no auth, shared by all hubs)") },
                 singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(hubNameText, { hubNameText = it; s.hubName = it }, label = { Text("Hub name (shown to other hubs)") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            Text("Hub id: ${s.hubId}", style = MaterialTheme.typography.bodySmall)
+            OutlinedTextField(peers, { peers = it; s.peerHubs = it },
+                label = { Text("Peer hubs (http://100.x.y.z:8080, one per line)") },
+                minLines = 2, modifier = Modifier.fillMaxWidth())
             if (hub) {
                 val urls = remember(hub, hubPort) { hubUrls(s.hubPort) }
                 Text(if (urls.isEmpty()) "No network address yet (Wi-Fi off?)" else "Reachable at:", style = MaterialTheme.typography.bodyMedium)
                 urls.forEach { Text(if (hubToken.isEmpty()) it else "$it/?token=…", style = MaterialTheme.typography.bodySmall) }
+                HubStatusCard()
+                Text("Heater owner overrides (empty = automatic: strongest signal wins)", style = MaterialTheme.typography.bodySmall)
+                heaters.forEach { h -> OwnerField(h.label, h.id, s) }
             }
             TextButton(onClick = {
                 runCatching {
@@ -104,6 +118,14 @@ fun SettingsScreen(nav: NavController) {
                 "optimisation and reach it over Wi-Fi/Tailscale. The token takes effect when hub mode is toggled.", style = MaterialTheme.typography.bodySmall)
         }
     }
+}
+
+@Composable
+private fun OwnerField(label: String, heaterId: String, s: Settings) {
+    var owner by remember(heaterId) { mutableStateOf(s.ownerOverride(heaterId) ?: "") }
+    OutlinedTextField(owner, { owner = it; s.setOwnerOverride(heaterId, it) },
+        label = { Text("Owner of $label (hub name or id)") },
+        singleLine = true, modifier = Modifier.fillMaxWidth())
 }
 
 @Composable

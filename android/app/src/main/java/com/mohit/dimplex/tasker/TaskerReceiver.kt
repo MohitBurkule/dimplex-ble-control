@@ -6,6 +6,7 @@ import android.content.Intent
 import android.util.Log
 import com.mohit.dimplex.app
 import com.mohit.dimplex.ble.Dimplex
+import com.mohit.dimplex.data.EventLog
 import com.mohit.dimplex.data.HeaterConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,7 +52,11 @@ class TaskerReceiver : BroadcastReceiver() {
                         "REFRESH" -> app.controller.poll(h)
                         else -> Unit
                     }
-                }.onFailure { Log.w(TAG, "$action ${h.label} failed: ${it.message}") }
+                    EventLog.log("INFO", "COMMAND", "tasker $action ok", h.label)
+                }.onFailure {
+                    Log.w(TAG, "$action ${h.label} failed: ${it.message}")
+                    EventLog.log("ERROR", "COMMAND", "tasker $action failed: ${it.message}", h.label)
+                }
             } finally {
                 pending.finish()
             }

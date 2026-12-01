@@ -26,6 +26,8 @@ data class Reading(
     val watts: Int? = null,
     /** Timer mode running our off schedule: shown as Off, not Timer. */
     val off: Boolean = false,
+    /** Hub that read this sample (Settings.hubId). Empty for rows written before multi-hub support. */
+    val hubId: String = "",
 )
 
 @Entity(tableName = "rssi", indices = [Index("heaterId", "ts"), Index("ts")])
@@ -38,8 +40,35 @@ data class RssiSample(
     val source: String = "adv",
 )
 
+/** Event log row: BLE / HTTP / COMMAND / HUB / TELEMETRY / PEER; level INFO / WARN / ERROR. */
+@Entity(tableName = "events", indices = [Index("ts")])
+data class AppEvent(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val ts: Long,
+    val hubId: String,
+    val level: String,
+    val category: String,
+    val heater: String?,
+    val message: String,
+)
+
+/** Hub health snapshot, one every 5 minutes. */
+@Entity(tableName = "telemetry", indices = [Index("ts")])
+data class TelemetrySample(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val ts: Long,
+    val hubId: String,
+    val batteryPct: Int?,
+    val charging: Boolean?,
+    val wifiRssi: Int?,
+    val linkMbps: Int?,
+    val tailscaleUp: Boolean?,
+    val freeMb: Int?,
+)
+
 data class HeaterAvg(val heaterId: String, val avg: Double?)
 data class HeaterRssi(val heaterId: String, val rssi: Double, val ts: Long)
+data class HeaterMaxRssi(val heaterId: String, val rssi: Int)
 
 @Dao
 interface ReadingDao {
@@ -93,6 +122,10 @@ interface RssiDao {
     @Query("SELECT rssi FROM rssi WHERE heaterId = :id ORDER BY ts DESC LIMIT 1")
     suspend fun latestRssi(id: String): Int?
 
+    /** Strongest RSSI per heater since [since] (hub ownership input). */
+    @Query("SELECT heaterId AS heaterId, MAX(rssi) AS rssi FROM rssi WHERE ts >= :since GROUP BY heaterId")
+    suspend fun maxRssiSince(since: Long): List<HeaterMaxRssi>
+
     /** Closed window of RSSI samples, oldest first (hub history). */
     @Query("SELECT * FROM rssi WHERE heaterId = :id AND ts >= :since ORDER BY ts")
     suspend fun since(id: String, since: Long): List<RssiSample>
@@ -101,10 +134,48 @@ interface RssiDao {
     suspend fun prune(before: Long)
 }
 
-@Database(entities = [Reading::class, RssiSample::class], version = 3, exportSchema = true)
+@Dao
+interface EventDao {
+    @Insert suspend fun insert(e: AppEvent)
+
+    /** Newest first; level and category are optional filters. */
+    @Query(
+        "SELECT * FROM events WHERE ts >= :since AND (:level IS NULL OR level = :level) " +
+            "AND (:category IS NULL OR category = :category) ORDER BY ts DESC LIMIT :limit"
+    )
+    suspend fun query(since: Long, level: String?, category: String?, limit: Int): List<AppEvent>
+
+    @Query("SELECT * FROM events ORDER BY ts")
+    suspend fun all(): List<AppEvent>
+
+    @Query("DELETE FROM events WHERE ts < :before")
+    suspend fun prune(before: Long)
+}
+
+@Dao
+interface TelemetryDao {
+    @Insert suspend fun insert(t: TelemetrySample)
+
+    @Query("SELECT * FROM telemetry WHERE ts >= :since ORDER BY ts")
+    suspend fun since(since: Long): List<TelemetrySample>
+
+    @Query("SELECT * FROM telemetry ORDER BY ts")
+    suspend fun all(): List<TelemetrySample>
+
+    @Query("DELETE FROM telemetry WHERE ts < :before")
+    suspend fun prune(before: Long)
+}
+
+@Database(
+    entities = [Reading::class, RssiSample::class, AppEvent::class, TelemetrySample::class],
+    version = 4,
+    exportSchema = true,
+)
 abstract class AppDb : RoomDatabase() {
     abstract fun readings(): ReadingDao
     abstract fun rssi(): RssiDao
+    abstract fun events(): EventDao
+    abstract fun telemetry(): TelemetryDao
 
     companion object {
         fun build(ctx: Context) = Room.databaseBuilder(ctx, AppDb::class.java, "dimplex.db")
