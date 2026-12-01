@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -64,11 +65,21 @@ fun HeatersScreen(nav: NavController) {
         Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
     }
 
+    val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val msg = runCatching {
+            ctx.contentResolver.openOutputStream(uri)!!.use { it.write(store.exportJson().toByteArray()) }
+            "Exported ${list.size} heater(s) — file contains PINs, keep it private"
+        }.getOrElse { "Export failed: ${it.message}" }
+        Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+    }
+
     Scaffold(topBar = {
         TopAppBar(title = { Text("Heaters") },
             navigationIcon = { IconButton(onClick = { nav.popBackStack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
             actions = {
                 IconButton(onClick = { picker.launch(arrayOf("application/json", "text/*", "*/*")) }) { Icon(Icons.Default.FileOpen, "Import JSON") }
+                IconButton(onClick = { saver.launch("heaters.json") }, enabled = list.isNotEmpty()) { Icon(Icons.Default.Share, "Export JSON") }
                 IconButton(onClick = { nav.navigate("discover") }) { Icon(Icons.Default.Search, "Find heaters") }
                 IconButton(onClick = { adding = true }) { Icon(Icons.Default.Add, "Add manually") }
             })

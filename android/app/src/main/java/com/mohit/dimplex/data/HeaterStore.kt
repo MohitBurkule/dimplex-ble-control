@@ -51,6 +51,9 @@ class HeaterStore(context: Context) {
         return imported.size
     }
 
+    /** Same format [import] reads, including PINs — for moving to another phone. */
+    fun exportJson(): String = json.encodeToString(HeaterFile.serializer(), HeaterFile(_list.value))
+
     fun upsert(h: HeaterConfig, previousId: String? = null) {
         val v = validate(h)
         save(_list.value.filterNot { it.id == v.id || it.id == previousId } + v)
