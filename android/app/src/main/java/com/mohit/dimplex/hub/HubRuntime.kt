@@ -20,6 +20,9 @@ import java.util.concurrent.ConcurrentHashMap
 /** Who is allowed to open the BLE link to a heater. [url] is null for this phone. */
 data class Owner(val hubId: String, val hubName: String, val url: String?)
 
+/** A command this hub forwarded to [owner], plus the owner's own command for it. */
+data class Forwarded(val owner: Owner, val command: CommandDto)
+
 /**
  * Multi-hub coordination.
  *
@@ -385,18 +388,34 @@ class HubRuntime(context: Context) {
         }
     }
 
-    /** Send a command for a heater this hub does not own to its owner. Null = nobody to forward to. */
-    suspend fun forward(label: String, what: String, body: String): PeerClient.Reply? = withContext(Dispatchers.IO) {
+    /**
+     * Send a command for a heater this hub does not own to its owner. Null when there is nobody to
+     * forward to or the owner did not accept the command; otherwise the owner's accepted command,
+     * whose id this hub then polls to mirror the owner's stages.
+     */
+    suspend fun forwardCommand(label: String, what: String, body: String): Forwarded? = withContext(Dispatchers.IO) {
         val owner = owners[label.lowercase()] ?: return@withContext null
         val url = owner.url ?: return@withContext null
         val path = "/api/heater/" + URLEncoder.encode(label, "UTF-8").replace("+", "%20") + "/" + what
         val reply = PeerClient.post(url, path, settings.hubToken, body)
-        if (reply == null || !reply.ok) {
-            HubLog.warn(HubLog.PEER, "forward $what $label to ${owner.hubName} failed (${reply?.status ?: "unreachable"})", label)
-        } else {
-            HubLog.info(HubLog.PEER, "forwarded $what $label to ${owner.hubName}", label)
+        val dto = reply?.takeIf { it.ok }?.let { r ->
+            runCatching { peerJson.decodeFromString(CommandDto.serializer(), r.body) }.getOrNull()
         }
-        reply
+        if (dto == null) {
+            HubLog.warn(HubLog.PEER, "forward $what $label to ${owner.hubName} failed (${reply?.status ?: "unreachable"})", label)
+            return@withContext null
+        }
+        HubLog.info(HubLog.PEER, "forwarded $what $label to ${owner.hubName} as ${dto.commandId}", label)
+        Forwarded(owner, dto)
+    }
+
+    /** GET /api/commands/<id> on the owner hub, for mirroring its progress here. */
+    suspend fun pollCommand(owner: Owner, id: String): CommandDto? = withContext(Dispatchers.IO) {
+        val url = owner.url ?: return@withContext null
+        val reply = PeerClient.get(url, "/api/commands/" + URLEncoder.encode(id, "UTF-8"), settings.hubToken)
+        reply?.takeIf { it.ok }?.let { r ->
+            runCatching { peerJson.decodeFromString(CommandDto.serializer(), r.body) }.getOrNull()
+        }
     }
 
     companion object {

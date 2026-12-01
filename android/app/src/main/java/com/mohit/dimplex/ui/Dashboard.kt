@@ -42,6 +42,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -54,6 +55,7 @@ import androidx.navigation.NavController
 import com.mohit.dimplex.app
 import com.mohit.dimplex.ble.Dimplex
 import com.mohit.dimplex.ble.Pairing
+import com.mohit.dimplex.data.CommandUi
 import com.mohit.dimplex.data.ConnectionState
 import com.mohit.dimplex.data.HeaterView
 import kotlinx.coroutines.delay
@@ -85,6 +87,7 @@ fun DashboardScreen(nav: NavController) {
     val remote = source.isRemote
     val heaters by source.heaters.collectAsState()
     val conn by source.connection.collectAsState()
+    val commands by source.commands.collectAsState()
     val prompt by Pairing.pinPrompt.collectAsState()
     val scope = rememberCoroutineScope()
     val now = rememberNow()
@@ -135,6 +138,7 @@ fun DashboardScreen(nav: NavController) {
                     view = v,
                     avgHours = avgHours,
                     now = now,
+                    cmd = commands[v.key],
                     onOpen = { nav.navigate("detail/" + Uri.encode(v.key)) },
                     onTimer = if (source.supportsTimer) ({ nav.navigate("timer/" + v.key) }) else null,
                 )
@@ -175,13 +179,24 @@ private fun UnreachableBanner(conn: ConnectionState, now: Long) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HeaterCard(view: HeaterView, avgHours: Int, now: Long, onOpen: () -> Unit, onTimer: (() -> Unit)?) {
+private fun HeaterCard(
+    view: HeaterView,
+    avgHours: Int,
+    now: Long,
+    cmd: CommandUi?,
+    onOpen: () -> Unit,
+    onTimer: (() -> Unit)?,
+) {
     val ctx = LocalContext.current
     val source = ctx.app.source
     val scope = rememberCoroutineScope()
     var slider by remember(view.setpoint) { mutableFloatStateOf((view.setpoint ?: 20).toFloat()) }
+    // The last command, so the Retry button on a failed one runs the same thing again.
+    var lastCommand by remember(view.key) { mutableStateOf<suspend () -> Unit>({}) }
+    val busy = cmd?.running == true
 
     fun run(desc: String, block: suspend () -> Unit) = scope.launch {
+        lastCommand = block
         try { block() } catch (e: Exception) { Toast.makeText(ctx, "$desc failed: ${e.message}", Toast.LENGTH_LONG).show() }
     }
 
@@ -210,22 +225,33 @@ private fun HeaterCard(view: HeaterView, avgHours: Int, now: Long, onOpen: () ->
             )
             view.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall) }
 
+            if (cmd != null) {
+                CommandProgressCard(cmd, onRetry = if (cmd.failed) ({ val prev = lastCommand; run("Retry") { prev() } }) else null)
+            }
+
             Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = { slider = (slider - 1).coerceAtLeast(Dimplex.MIN_TEMP.toFloat()); run("Set temp") { source.setTemp(view.key, slider.toInt()) } }) { Text("−") }
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = { slider = (slider - 1).coerceAtLeast(Dimplex.MIN_TEMP.toFloat()); run("Set temp") { source.setTemp(view.key, slider.toInt()) } },
+                ) { Text("−") }
                 Slider(value = slider, onValueChange = { slider = it.toInt().toFloat() },
+                    enabled = !busy,
                     valueRange = Dimplex.MIN_TEMP.toFloat()..Dimplex.MAX_TEMP.toFloat(), steps = 22,
                     onValueChangeFinished = { run("Set temp") { source.setTemp(view.key, slider.toInt()) } },
                     modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
-                OutlinedButton(onClick = { slider = (slider + 1).coerceAtMost(Dimplex.MAX_TEMP.toFloat()); run("Set temp") { source.setTemp(view.key, slider.toInt()) } }) { Text("+") }
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = { slider = (slider + 1).coerceAtMost(Dimplex.MAX_TEMP.toFloat()); run("Set temp") { source.setTemp(view.key, slider.toInt()) } },
+                ) { Text("+") }
             }
             Text("Target ${slider.toInt()} °C", style = MaterialTheme.typography.labelMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf("manual" to "Manual", "eco" to "Eco", "frost" to "Frost", "timer" to "Timer").forEach { (mode, name) ->
-                    FilterChip(selected = view.mode == mode, onClick = { run("Set mode") { source.setMode(view.key, mode) } }, label = { Text(name) })
+                    FilterChip(selected = view.mode == mode, enabled = !busy, onClick = { run("Set mode") { source.setMode(view.key, mode) } }, label = { Text(name) })
                 }
-                FilterChip(selected = view.mode == "off", onClick = { run("Off") { source.setMode(view.key, "off") } }, label = { Text("Off") })
+                FilterChip(selected = view.mode == "off", enabled = !busy, onClick = { run("Off") { source.setMode(view.key, "off") } }, label = { Text("Off") })
                 if (onTimer != null) TextButton(onClick = onTimer) { Text("Edit timer") }
-                TextButton(onClick = { run("Refresh") { source.refresh(view.key) } }) { Text("Refresh") }
+                TextButton(enabled = !busy, onClick = { run("Refresh") { source.refresh(view.key) } }) { Text("Refresh") }
             }
         }
     }

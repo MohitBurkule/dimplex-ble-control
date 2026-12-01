@@ -1,11 +1,13 @@
 package com.mohit.dimplex.data
 
 import android.util.Log
+import com.mohit.dimplex.hub.CommandDto
 import com.mohit.dimplex.hub.EventDto
 import com.mohit.dimplex.hub.HeaterStatusDto
 import com.mohit.dimplex.hub.HistoryDto
 import com.mohit.dimplex.hub.HubDto
 import com.mohit.dimplex.hub.HubsDto
+import com.mohit.dimplex.hub.ReadingDto
 import com.mohit.dimplex.hub.StatusDto
 import com.mohit.dimplex.hub.peerJson
 import kotlinx.coroutines.CancellationException
@@ -41,6 +43,8 @@ class RemoteRepository(private val settings: Settings) : HeaterSource {
     override val heaters: StateFlow<List<HeaterView>> = _heaters
     private val _connection = MutableStateFlow(ConnectionState(online = false))
     override val connection: StateFlow<ConnectionState> = _connection
+    private val _commands = MutableStateFlow<Map<String, CommandUi>>(emptyMap())
+    override val commands: StateFlow<Map<String, CommandUi>> = _commands
     private val _hubs = MutableStateFlow<List<HubDto>>(emptyList())
     /** Every hub the owner knows about (GET /api/hubs), newest snapshot. */
     val hubs: StateFlow<List<HubDto>> = _hubs
@@ -100,11 +104,12 @@ class RemoteRepository(private val settings: Settings) : HeaterSource {
         }
     }
 
-    /** GET /api/logs — the hub's event log, oldest first, as the server returns it. */
-    suspend fun logs(category: String?, limit: Int = 300): List<EventDto> = withContext(Dispatchers.IO) {
+    /** GET /api/logs — the hub's event log, newest first, as the server returns it. */
+    suspend fun logs(category: String?, limit: Int = 300, heater: String? = null): List<EventDto> = withContext(Dispatchers.IO) {
         val path = buildString {
             append("/api/logs?limit=").append(limit)
             if (!category.isNullOrBlank()) append("&category=").append(URLEncoder.encode(category, "UTF-8"))
+            if (!heater.isNullOrBlank()) append("&heater=").append(URLEncoder.encode(heater, "UTF-8"))
         }
         val body = get(settings.remoteBaseUrl(), path, settings.remoteToken)
         peerJson.decodeFromString(ListSerializer(EventDto.serializer()), body)
@@ -144,16 +149,81 @@ class RemoteRepository(private val settings: Settings) : HeaterSource {
         command(key, "refresh", "{}")
     }
 
-    /** POST /api/heater/<label>/<what>; the reply carries the refreshed status, which we adopt. */
+    /**
+     * POST /api/heater/<label>/<what>. The hub answers 202 immediately and does the Bluetooth work
+     * in the background, so poll GET /api/commands/<id> and publish the progress in [commands].
+     * A hub that still answers with the final status (older version) is understood as well.
+     */
     private suspend fun command(key: String, what: String, body: String) = withContext(Dispatchers.IO) {
         val base = settings.remoteBaseUrl()
         val path = "/api/heater/" + URLEncoder.encode(key, "UTF-8") + "/" + what
         val reply = request(base, "POST", path, body, settings.remoteToken)
         if (reply.status !in 200..299) throw IOException(message(reply))
-        runCatching { peerJson.decodeFromString(StatusDto.serializer(), reply.body) }.getOrNull()?.let { dto ->
-            _heaters.value = dto.heaters.map { view(it) }
-            _connection.value = ConnectionState(online = true, lastOkTs = System.currentTimeMillis(), hubName = dto.hub)
+        val dto = runCatching { peerJson.decodeFromString(CommandDto.serializer(), reply.body) }.getOrNull()
+        if (dto == null) {
+            runCatching { peerJson.decodeFromString(StatusDto.serializer(), reply.body) }.getOrNull()?.let { adopt(it) }
+            return@withContext
         }
+        _commands.update { it + (key to commandUi(dto)) }
+        awaitCommand(base, key, dto.commandId)
+    }
+
+    /** Poll one command every [COMMAND_POLL_MS] until it is done or failed (or [COMMAND_TIMEOUT_MS]). */
+    private suspend fun awaitCommand(base: String, key: String, id: String) {
+        val deadline = System.currentTimeMillis() + COMMAND_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            val dto = runCatching {
+                peerJson.decodeFromString(
+                    CommandDto.serializer(),
+                    get(base, "/api/commands/" + URLEncoder.encode(id, "UTF-8"), settings.remoteToken),
+                )
+            }.getOrNull()
+            if (dto != null) {
+                _commands.update { it + (key to commandUi(dto)) }
+                if (dto.done) {
+                    // Adopt the read-back the hub saw; fall back to a full status refresh.
+                    val reading = dto.reading
+                    if (reading != null) adoptReading(key, reading) else refreshStatus()
+                    _commands.update { it - key }
+                    return
+                }
+                if (dto.failed) return
+            }
+            delay(COMMAND_POLL_MS)
+        }
+        _commands.update { m ->
+            val c = m[key] ?: return@update m
+            m + (key to c.copy(
+                done = false,
+                failed = true,
+                error = "no answer from the hub after ${COMMAND_TIMEOUT_MS / 1000}s",
+            ))
+        }
+    }
+
+    /** Apply the reading a finished command returned, without another round trip. */
+    private fun adoptReading(key: String, r: ReadingDto) {
+        _heaters.update { list ->
+            list.map { v ->
+                if (v.key != key && !v.label.equals(key, true)) return@map v
+                v.copy(
+                    roomTemp = r.room ?: v.roomTemp,
+                    setpoint = r.target ?: v.setpoint,
+                    mode = if (r.mode.isBlank()) v.mode else r.mode,
+                    heating = r.heating ?: v.heating,
+                    watts = r.watts ?: v.watts,
+                    ts = if (r.ts > 0) r.ts * 1000L else v.ts,
+                    stale = false,
+                    error = null,
+                )
+            }
+        }
+    }
+
+    /** Adopt a whole status snapshot (POST replies from hubs that have no command tracker). */
+    private fun adopt(dto: StatusDto) {
+        _heaters.value = dto.heaters.map { view(it) }
+        _connection.value = ConnectionState(online = true, lastOkTs = System.currentTimeMillis(), hubName = dto.hub)
     }
 
     private fun fail(message: String) {
@@ -222,5 +292,11 @@ class RemoteRepository(private val settings: Settings) : HeaterSource {
         private const val TAG = "RemoteHub"
         const val POLL_MS = 15_000L
         private const val TIMEOUT_MS = 4_000
+
+        /** How often a running command is polled at GET /api/commands/<id>. */
+        private const val COMMAND_POLL_MS = 700L
+
+        /** Give up on a command after this long (the hub's own BLE work can take a minute). */
+        private const val COMMAND_TIMEOUT_MS = 90_000L
     }
 }

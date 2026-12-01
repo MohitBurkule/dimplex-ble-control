@@ -1,6 +1,7 @@
 package com.mohit.dimplex.hub
 
 import com.mohit.dimplex.ble.Dimplex
+import com.mohit.dimplex.data.Event
 import com.mohit.dimplex.data.Reading
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -149,6 +150,16 @@ val peerJson = Json {
     isLenient = true
     encodeDefaults = true
 }
+
+/** Wire format of one event-log row (GET /api/logs). */
+fun eventDto(e: Event) = EventDto(
+    ts = e.ts,
+    hubId = e.hubId,
+    level = e.level,
+    category = e.category,
+    heater = e.heater,
+    message = e.message,
+)
 
 /** Wire format shared by GET /api/status and GET /api/history. */
 fun readingDto(r: Reading, rssi: Int?): ReadingDto = ReadingDto(

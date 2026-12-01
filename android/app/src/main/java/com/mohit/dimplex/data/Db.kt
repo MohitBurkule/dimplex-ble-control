@@ -143,14 +143,22 @@ interface RssiDao {
 interface EventDao {
     @Insert suspend fun insert(e: Event)
 
-    /** Filtered newest-first slice of the log (hub GET /api/logs). */
+    /** Filtered newest-first slice of the log (hub GET /api/logs, one heater's log in Detail). */
     @Query(
         "SELECT * FROM events WHERE ts >= :since" +
             " AND (:level IS NULL OR level = :level)" +
             " AND (:category IS NULL OR category = :category)" +
-            " AND (:hubId IS NULL OR hubId = :hubId) ORDER BY ts DESC LIMIT :limit"
+            " AND (:hubId IS NULL OR hubId = :hubId)" +
+            " AND (:heater IS NULL OR heater = :heater) ORDER BY ts DESC LIMIT :limit"
     )
-    suspend fun query(since: Long, level: String?, category: String?, hubId: String?, limit: Int): List<Event>
+    suspend fun query(
+        since: Long,
+        level: String?,
+        category: String?,
+        hubId: String?,
+        heater: String?,
+        limit: Int,
+    ): List<Event>
 
     @Query("SELECT * FROM events WHERE id = :id")
     suspend fun byId(id: Long): Event?

@@ -95,10 +95,20 @@ hub instead of the radios:
    (including Off), heating/watts, owning hub and age. When the hub cannot be reached the last data stays
    on screen, marked stale, behind a **Hub unreachable** banner.
 4. Detail keeps working: the chart loads `GET /api/history?heater=<label>&hours=<range>`. Temperature and
-   mode changes (`POST /api/heater/<label>/{temp,mode}`, `refresh`) apply to the real heater and the reply
-   refreshes the screen; failures appear as a Toast with the hub's message.
+   mode changes (`POST /api/heater/<label>/{temp,mode}`, `refresh`) apply to the real heater and report
+   their progress while they run (see below); its **Log (from …)** section shows the hub's events for
+   that heater.
 5. A **Hubs** card lists every hub from `GET /api/hubs` (battery, charging, Wi-Fi, Tailscale, version), and
    the info icon opens a **Hub logs** screen over `GET /api/logs`.
+
+Commands run asynchronously: `POST /api/heater/<label>/{temp,mode,refresh}` answers 202 at once with the
+command id and the stage `received`, and the Bluetooth work then reports its progress through
+`GET /api/commands/<id>` (`queued` → `connecting` → `writing` → `verifying` → `done`, or `failed` with the
+error; a command forwarded to the heater's owner hub additionally mirrors the owner's stages prefixed with
+`owner: `). The web page and the app poll it every 700 ms and show the current step, elapsed seconds and a
+Retry button on failure, and `GET /api/commands?heater=<label>` lists the recent ones; `?wait=1` keeps the
+old blocking reply and every stage is also written to the event log (category `COMMAND`), which
+`GET /api/logs?heater=<label>` returns for the Detail screen's "Log (from …)" section.
 
 Remote mode and hub mode are mutually exclusive on one phone: enabling one turns the other off. Turning
 remote mode off restores local BLE polling and the local database exactly as before.

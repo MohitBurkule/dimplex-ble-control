@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -52,15 +53,17 @@ fun LogsScreen(nav: NavController) {
     val app = LocalContext.current.app
     val categories = listOf("", HubLog.BLE, HubLog.HTTP, HubLog.COMMAND, HubLog.HUB, HubLog.TELEMETRY, HubLog.PEER)
     var category by remember { mutableStateOf("") }
+    var heater by remember { mutableStateOf("") }
+    val heaters by app.source.heaters.collectAsState()
     var entries by remember { mutableStateOf<List<EventDto>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
     var reloads by remember { mutableIntStateOf(0) }
     val fmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
 
-    LaunchedEffect(category, reloads) {
+    LaunchedEffect(category, heater, reloads) {
         while (true) {
             try {
-                entries = app.remote.logs(category.ifEmpty { null })
+                entries = app.remote.logs(category.ifEmpty { null }, heater = heater.ifEmpty { null })
                 error = null
             } catch (e: CancellationException) {
                 throw e
@@ -85,6 +88,19 @@ fun LogsScreen(nav: NavController) {
             ) {
                 categories.forEach { c ->
                     FilterChip(selected = category == c, onClick = { category = c }, label = { Text(c.ifEmpty { "All" }) })
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip(selected = heater.isEmpty(), onClick = { heater = "" }, label = { Text("All heaters") })
+                heaters.forEach { h ->
+                    FilterChip(
+                        selected = heater.equals(h.label, true),
+                        onClick = { heater = if (heater.equals(h.label, true)) "" else h.label },
+                        label = { Text(h.label) },
+                    )
                 }
             }
             error?.let {

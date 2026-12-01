@@ -13,6 +13,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,11 +37,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
+import com.mohit.dimplex.DimplexApp
 import com.mohit.dimplex.app
 import com.mohit.dimplex.data.HistoryPoint
+import com.mohit.dimplex.hub.EventDto
+import com.mohit.dimplex.hub.HubLog
+import com.mohit.dimplex.hub.eventDto
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.DateFormat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 
 /**
@@ -62,12 +71,17 @@ fun DetailScreen(nav: NavController, id: String) {
         ?: all.firstOrNull { it.label.equals(id, true) || it.label.equals(decoded, true) }
     val key = view?.key ?: decoded
     val status by app.controller.status.collectAsState()
+    val commands by source.commands.collectAsState()
+    val cmd = commands[key]
+    val conn by source.connection.collectAsState()
     val ranges = listOf("6h" to 6, "24h" to 24, "7d" to 168, "30d" to 720)
     var hours by remember { mutableIntStateOf(24) }
     val now = rememberNow(30_000)
     var points by remember(key, hours) { mutableStateOf<List<HistoryPoint>>(emptyList()) }
     var historyError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    // The last command, so the Retry button on a failed one runs the same thing again.
+    var lastCommand by remember(key) { mutableStateOf<suspend () -> Unit>({}) }
 
     LaunchedEffect(key, hours, now / 60_000) {
         try {
@@ -81,6 +95,7 @@ fun DetailScreen(nav: NavController, id: String) {
     }
 
     fun run(desc: String, block: suspend () -> Unit) = scope.launch {
+        lastCommand = block
         try { block() } catch (e: Exception) { Toast.makeText(ctx, "$desc failed: ${e.message}", Toast.LENGTH_LONG).show() }
     }
 
@@ -127,9 +142,12 @@ fun DetailScreen(nav: NavController, id: String) {
                     style = MaterialTheme.typography.bodyLarge,
                 )
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { run("Set temp") { source.setTemp(view.key, (view.setpoint ?: 20) - 1) } }) { Text("−1 °C") }
-                    OutlinedButton(onClick = { run("Set temp") { source.setTemp(view.key, (view.setpoint ?: 20) + 1) } }) { Text("+1 °C") }
-                    OutlinedButton(onClick = { run("Refresh") { source.refresh(view.key) } }) { Text("Refresh") }
+                    OutlinedButton(enabled = cmd?.running != true, onClick = { run("Set temp") { source.setTemp(view.key, (view.setpoint ?: 20) - 1) } }) { Text("−1 °C") }
+                    OutlinedButton(enabled = cmd?.running != true, onClick = { run("Set temp") { source.setTemp(view.key, (view.setpoint ?: 20) + 1) } }) { Text("+1 °C") }
+                    OutlinedButton(enabled = cmd?.running != true, onClick = { run("Refresh") { source.refresh(view.key) } }) { Text("Refresh") }
+                }
+                cmd?.let {
+                    CommandProgressCard(it, onRetry = if (it.failed) ({ val prev = lastCommand; run("Retry") { prev() } }) else null)
                 }
                 view.error?.let { Text("Last error: $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             }
@@ -159,7 +177,69 @@ fun DetailScreen(nav: NavController, id: String) {
                 }
                 st?.model?.let { Text("Model: $it · ${app.heaters.byId(view.key)?.address ?: ""}", style = MaterialTheme.typography.labelSmall) }
             }
+
+            HeaterLogSection(
+                app = app,
+                label = view?.label ?: decoded,
+                remote = remote,
+                hubName = conn.hubName,
+            )
         }
+    }
+}
+
+/**
+ * This heater's slice of the event log. In remote mode it is the HUB's log (GET /api/logs?heater=…),
+ * locally the app's own events table, newest first, refreshed every 10 s.
+ */
+@Composable
+private fun HeaterLogSection(app: DimplexApp, label: String, remote: Boolean, hubName: String?) {
+    var entries by remember(label, remote) { mutableStateOf<List<EventDto>>(emptyList()) }
+    var error by remember(label, remote) { mutableStateOf<String?>(null) }
+    val fmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
+
+    LaunchedEffect(label, remote) {
+        while (true) {
+            try {
+                entries = if (remote) {
+                    app.remote.logs(category = null, limit = 200, heater = label)
+                } else {
+                    val since = System.currentTimeMillis() - 7 * 24 * 3_600_000L
+                    app.db.events().query(since, null, null, null, label, 200).map { eventDto(it) }
+                }
+                error = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.message ?: "log unavailable"
+            }
+            delay(10_000)
+        }
+    }
+
+    Text(
+        if (remote) "Log (from ${hubName ?: "hub"})" else "Log (local)",
+        style = MaterialTheme.typography.titleMedium,
+    )
+    error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+    if (entries.isEmpty() && error == null) {
+        Text("No entries for this heater yet", style = MaterialTheme.typography.bodySmall)
+    }
+    entries.take(100).forEach { e ->
+        Column {
+            Text(
+                fmt.format(Date(e.ts)) + "  " + e.category +
+                    (if (e.heater.isNullOrBlank()) "" else "  [" + e.heater + "]"),
+                style = MaterialTheme.typography.labelMedium,
+                color = when (e.level) {
+                    HubLog.ERROR -> MaterialTheme.colorScheme.error
+                    HubLog.WARN -> MaterialTheme.colorScheme.tertiary
+                    else -> MaterialTheme.colorScheme.onSurface
+                },
+            )
+            Text(e.message, style = MaterialTheme.typography.bodySmall)
+        }
+        HorizontalDivider()
     }
 }
 

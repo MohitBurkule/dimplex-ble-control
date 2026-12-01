@@ -4,11 +4,12 @@ import android.content.Context
 import android.util.Log
 import com.mohit.dimplex.app
 import com.mohit.dimplex.ble.Dimplex
-import com.mohit.dimplex.data.Event
+import com.mohit.dimplex.data.HeaterConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
@@ -47,9 +48,13 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
     private var socket: ServerSocket? = null
     private var job: Job? = null
 
+    /** Where accepted commands run in the background (the same scope the server itself runs in). */
+    private var jobScope: CoroutineScope? = null
+
     fun start(scope: CoroutineScope) {
         // A failed bind finishes the job, so "isActive" (not "non-null") decides whether we are running.
         if (job?.isActive == true) return
+        jobScope = scope
         job = scope.launch(Dispatchers.IO) {
             val ss = try {
                 ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress("0.0.0.0", port)) }
@@ -179,6 +184,8 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
             r.method == "GET" && r.path == "/api/history" -> history(r.query)
             r.method == "GET" && r.path == "/api/logs" -> logs(r.query)
             r.method == "GET" && r.path == "/api/telemetry" -> telemetry(r.query)
+            r.method == "GET" && r.path == "/api/commands" -> commands(r.query)
+            r.method == "GET" && r.path.startsWith("/api/commands/") -> command(decode(r.path.removePrefix("/api/commands/")))
             r.method == "POST" && r.path.startsWith("/api/heater/") -> act(r, remote)
             else -> text(404, "not found")
         }
@@ -219,14 +226,28 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         return jsonResponse(json.encodeToString(ListSerializer(HistoryDto.serializer()), rows))
     }
 
-    /** GET /api/logs?since=<unix>&level=&category=&limit=500 */
+    /** GET /api/logs?since=<unix>&level=&category=&heater=&limit=500 */
     private suspend fun logs(q: Map<String, String>): Response {
         val since = sinceMs(q["since"])
         val level = q["level"]?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
         val category = q["category"]?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+        val heater = q["heater"]?.trim()?.takeIf { it.isNotEmpty() }
         val limit = (q["limit"]?.toIntOrNull() ?: 500).coerceIn(1, 2_000)
-        val rows = app.db.events().query(since, level, category, null, limit)
+        val rows = app.db.events().query(since, level, category, null, heater, limit)
         return jsonResponse(json.encodeToString(ListSerializer(EventDto.serializer()), rows.map { eventDto(it) }))
+    }
+
+    /** GET /api/commands/<id> — progress of one command, for the page and the remote app. */
+    private fun command(id: String): Response {
+        val cmd = CommandTracker.get(id) ?: return text(404, "unknown command $id")
+        return jsonResponse(json.encodeToString(CommandDto.serializer(), cmd))
+    }
+
+    /** GET /api/commands?heater=<label>&limit=50 — recent commands, newest first. */
+    private fun commands(q: Map<String, String>): Response {
+        val limit = (q["limit"]?.toIntOrNull() ?: 50).coerceIn(1, 100)
+        val rows = CommandTracker.recent(q["heater"], limit)
+        return jsonResponse(json.encodeToString(ListSerializer(CommandDto.serializer()), rows))
     }
 
     /** GET /api/telemetry?hours=24 */
@@ -243,6 +264,12 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         return if (n > 1_000_000_000_000L) n else n * 1000L
     }
 
+    /**
+     * POST /api/heater/<label>/<what>. Answers 202 with the new command immediately; the Bluetooth
+     * work runs in the background and reports stages through [CommandTracker], which the caller polls
+     * at GET /api/commands/<id>. `?wait=1` keeps the old blocking behaviour for the web page and
+     * older clients.
+     */
     private suspend fun act(r: Request, remote: String): Response {
         val rest = r.path.removePrefix("/api/heater/")
         val slash = rest.indexOf('/')
@@ -254,54 +281,97 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         val body = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrDefault(JsonObject(emptyMap()))
         fun field(name: String): JsonPrimitive? = runCatching { body[name]?.jsonPrimitive }.getOrNull()
 
+        val temp = field("temp")?.intOrNull
+        val mode = field("mode")?.content?.trim()?.lowercase()
+        // Validate before anything asynchronous starts: a bad request must never become a failed command.
+        val action = when (what) {
+            "temp" -> {
+                val t = temp ?: return text(400, "temp required")
+                if (t !in Dimplex.MIN_TEMP..Dimplex.MAX_TEMP)
+                    return text(400, "temp must be ${Dimplex.MIN_TEMP}-${Dimplex.MAX_TEMP}")
+                "Set $t °C"
+            }
+            "mode" -> when (mode) {
+                "off" -> "Mode: Off"
+                "timer", "manual", "eco", "frost" -> "Mode: " + mode!!.replaceFirstChar { it.uppercase() }
+                else -> return text(400, "mode must be one of timer, manual, eco, frost, off")
+            }
+            "refresh" -> "Refresh"
+            else -> return text(404, "not found")
+        }
+
         // Another hub owns this heater: forward, never touch the radio here.
         val owner = app.hub.ownerOf(label)
-        if (owner != null && owner.url != null) {
-            val reply = app.hub.forward(label, what, raw)
-                ?: return text(502, "owner hub ${owner.hubName} unreachable")
-            HubLog.info(HubLog.COMMAND, "$remote $what $label -> ${reply.status} forwarded to ${owner.hubName}", label)
-            return Response(reply.status, "application/json", reply.body.toByteArray(StandardCharsets.UTF_8))
+        val peer = owner?.takeIf { it.url != null }
+        val id = CommandTracker.create(label, action, peer?.hubName)
+        HubLog.info(HubLog.COMMAND, "$remote $what $label: ${if (peer != null) "forwarding to ${peer.hubName}" else "local"} ($id)", label)
+        if (peer != null) startForward(id, label, what, raw, peer) else startLocal(id, h, what, temp, mode)
+
+        if (r.query["wait"] != "1") {
+            val cmd = CommandTracker.get(id) ?: return text(500, "command lost")
+            return jsonResponse(json.encodeToString(CommandDto.serializer(), cmd), 202)
         }
-        try {
-            when (what) {
-                "temp" -> {
-                    val t = field("temp")?.intOrNull ?: return text(400, "temp required")
-                    if (t !in Dimplex.MIN_TEMP..Dimplex.MAX_TEMP)
-                        return text(400, "temp must be ${Dimplex.MIN_TEMP}-${Dimplex.MAX_TEMP}")
-                    app.controller.setTemp(h, t)
-                    HubLog.info(HubLog.COMMAND, "$remote temp $label -> $t", label)
-                }
-                "mode" -> {
-                    val m = field("mode")?.content?.trim()?.lowercase()
-                    when (m) {
-                        "off" -> { app.controller.off(h); HubLog.info(HubLog.COMMAND, "$remote mode $label -> off", label) }
-                        "timer", "manual", "eco", "frost" -> {
-                            app.controller.setMode(h, Dimplex.modeFromName(m)!!)
-                            HubLog.info(HubLog.COMMAND, "$remote mode $label -> $m", label)
-                        }
-                        else -> return text(400, "mode must be one of timer, manual, eco, frost, off")
-                    }
-                }
-                "refresh" -> { app.controller.poll(h); HubLog.info(HubLog.COMMAND, "$remote refresh $label -> ok", label) }
-                else -> return text(404, "not found")
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            HubLog.error(HubLog.COMMAND, "$remote $what $label failed: ${e.message}", label)
-            return text(502, e.message ?: "ble error")
-        }
+        val final = CommandTracker.await(id, WAIT_TIMEOUT_MS) ?: return text(500, "command lost")
+        if (final.failed) return text(502, final.error ?: "command failed")
+        if (!final.done) return text(503, "timed out after ${WAIT_TIMEOUT_MS / 1000}s")
+        HubLog.info(HubLog.COMMAND, "$remote $what $label done", label)
         return jsonResponse(statusJson(proxyOk(r)))
     }
 
-    private fun eventDto(e: Event) = EventDto(
-        ts = e.ts,
-        hubId = e.hubId,
-        level = e.level,
-        category = e.category,
-        heater = e.heater,
-        message = e.message,
-    )
+    /** Run the command on this phone's radio; each stage goes to the tracker (and the event log). */
+    private fun startLocal(id: String, h: HeaterConfig, what: String, temp: Int?, mode: String?) {
+        val scope = jobScope ?: return CommandTracker.fail(id, "hub server not running")
+        scope.launch(Dispatchers.IO) {
+            val onStage: (String) -> Unit = { CommandTracker.stage(id, it) }
+            try {
+                val reading = when (what) {
+                    "temp" -> app.controller.setTemp(h, temp!!, onStage)
+                    "mode" -> if (mode == "off") app.controller.off(h, onStage)
+                        else app.controller.setMode(h, Dimplex.modeFromName(mode!!)!!, onStage)
+                    else -> app.controller.poll(h, onStage)
+                }
+                val rssi = runCatching { app.db.rssi().latestRssi(h.id) }.getOrNull()
+                CommandTracker.done(id, readingDto(reading, rssi))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                CommandTracker.fail(id, e.message ?: "ble error")
+            }
+        }
+    }
+
+    /** Hand the command to the owner hub, then mirror the owner's stages into our tracker. */
+    private fun startForward(id: String, label: String, what: String, raw: String, owner: Owner) {
+        val scope = jobScope ?: return CommandTracker.fail(id, "hub server not running")
+        scope.launch(Dispatchers.IO) {
+            val fwd = app.hub.forwardCommand(label, what, raw)
+            if (fwd == null) {
+                CommandTracker.fail(id, "owner hub ${owner.hubName} unreachable")
+                return@launch
+            }
+            CommandTracker.stage(id, "forwarded to ${fwd.owner.hubName}")
+            mirror(id, fwd.owner, fwd.command.commandId)
+        }
+    }
+
+    /** Poll the owner's command and copy every new stage here, prefixed with "owner: ". */
+    private suspend fun mirror(id: String, owner: Owner, ownerId: String) {
+        val deadline = System.currentTimeMillis() + WAIT_TIMEOUT_MS
+        var seen = 0
+        while (System.currentTimeMillis() < deadline) {
+            val cmd = app.hub.pollCommand(owner, ownerId)
+            if (cmd != null) {
+                cmd.stages.drop(seen).forEach { CommandTracker.stage(id, CommandTracker.OWNER_PREFIX + it.stage) }
+                seen = cmd.stages.size
+                when {
+                    cmd.failed -> return CommandTracker.fail(id, cmd.error ?: "failed on ${owner.hubName}")
+                    cmd.done -> return CommandTracker.done(id, cmd.reading)
+                }
+            }
+            delay(700)
+        }
+        CommandTracker.fail(id, "timed out waiting for ${owner.hubName}")
+    }
 
     private fun telemetryDto(t: com.mohit.dimplex.data.TelemetrySample) = TelemetryDto(
         ts = t.ts,
@@ -314,7 +384,8 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         freeMb = t.freeMb,
     )
 
-    private fun jsonResponse(s: String) = Response(200, "application/json", s.toByteArray(StandardCharsets.UTF_8))
+    private fun jsonResponse(s: String, status: Int = 200) =
+        Response(status, "application/json", s.toByteArray(StandardCharsets.UTF_8))
 
     private fun text(code: Int, msg: String) = Response(code, "text/plain; charset=utf-8", msg.toByteArray(StandardCharsets.UTF_8))
 
@@ -331,6 +402,7 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
 
     private fun reason(code: Int): String = when (code) {
         200 -> "OK"
+        202 -> "Accepted"
         400 -> "Bad Request"
         401 -> "Unauthorized"
         404 -> "Not Found"
@@ -343,6 +415,9 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
 
     companion object {
         const val TAG = "DimplexHub"
+
+        /** How long ?wait=1 (and a forwarding hub) waits for a command to finish. */
+        private const val WAIT_TIMEOUT_MS = 120_000L
     }
 }
 
@@ -385,7 +460,30 @@ const TK=new URLSearchParams(location.search).get('token');
 const A=u=>TK?u+(u.includes('?')?'&':'?')+'token='+encodeURIComponent(TK):u;
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const ago=s=>s<90?Math.round(s)+'s':s<5400?Math.round(s/60)+' min':Math.round(s/3600)+' h';
-async function post(l,p,b){await fetch(A(`/api/heater/${'$'}{encodeURIComponent(l)}/${'$'}{p}`),{method:'POST',body:JSON.stringify(b||{})});load();loadHubs()}
+const cmds={};
+function stageText(c){const raw=c.stage||'received';const own=raw.indexOf('owner: ')===0;const k=own?raw.slice(7):raw;const p=own?'owner: ':'';
+if(k==='failed'||c.failed)return '<span class=err>Failed: '+esc(c.error||'unknown')+'</span>';
+if(k==='done')return 'Done ✓';
+if(k==='received')return p+'Hub received…';
+if(k.indexOf('forwarded')===0)return esc(p+k)+'…';
+if(k==='queued')return p+'Waiting for Bluetooth…';
+if(k==='connecting')return p+'Connecting to '+esc(c.heater)+'…';
+if(k==='writing')return p+'Writing…';
+if(k==='verifying')return p+'Verifying…';
+return esc(p+k)}
+function paint(){document.querySelectorAll('[data-cmd]').forEach(el=>{const l=el.getAttribute('data-cmd');const c=cmds[l];
+if(!c){el.innerHTML='';return}
+el.innerHTML=stageText(c)+(c.done||c.failed?'':' · '+Math.round((Date.now()-c.createdTs)/1000)+'s')})}
+async function watch(l,id){try{for(let i=0;i<130;i++){
+const c=await (await fetch(A('/api/commands/'+encodeURIComponent(id)))).json();
+cmds[l]=c;paint();
+if(c.done||c.failed){delete cmds[l];paint();load();return}
+await new Promise(r=>setTimeout(r,700))}}catch(e){}delete cmds[l];paint()}
+async function post(l,p,b){const r=await fetch(A(`/api/heater/${'$'}{encodeURIComponent(l)}/${'$'}{p}`),{method:'POST',body:JSON.stringify(b||{})});
+if(!r.ok){alert('command failed: '+await r.text());return}
+const c=await r.json();
+if(c&&c.commandId){cmds[l]=c;paint();watch(l,c.commandId)}
+load();loadHubs()}
 async function load(){const s=await (await fetch(A('/api/status'))).json();
 document.getElementById('h').innerHTML=(s.heaters||[]).map(x=>{const r=x.reading||{};const mode=r.mode||'?';
 const btn=(m,t)=>`<button class="${'$'}{mode==m?'on':''}" onclick="post('${'$'}{x.label}','mode',{mode:'${'$'}{m}'})">${'$'}{t}</button>`;
@@ -396,10 +494,12 @@ ${'$'}{r.heating?' · <b>heating</b> ~'+(r.watts||0)+' W':''}</div>
 <div class=m>${'$'}{x.age!=null?'updated '+Math.round(x.age/60)+' min ago':''}
 ${'$'}{x.ownerHubName?' · hub '+esc(x.ownerHubName):''}${'$'}{x.stale?' · <span class=err>stale</span>':''}
 ${'$'}{x.error?' · <span class=err>'+esc(x.error)+'</span>':''}</div>
+<div class=m data-cmd="${'$'}{esc(x.label)}"></div>
 <button onclick="post('${'$'}{x.label}','temp',{temp:${'$'}{(r.target||18)}-1})">−</button>
 <button onclick="post('${'$'}{x.label}','temp',{temp:${'$'}{(r.target||18)}+1})">+</button>
 ${'$'}{btn('manual','Manual')}${'$'}{btn('eco','Eco')}${'$'}{btn('frost','Frost')}${'$'}{btn('off','Off')}
 <button onclick="post('${'$'}{x.label}','refresh')">↻</button></div>`}).join('');
+paint();
 document.getElementById('u').textContent='hub '+s.hub+' · polled every '+s.interval+'s'}
 async function loadHubs(){
 try{const d=await (await fetch(A('/api/hubs'))).json();

@@ -1,5 +1,7 @@
 package com.mohit.dimplex.data
 
+import com.mohit.dimplex.hub.CommandDto
+import com.mohit.dimplex.hub.CommandTracker
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -48,6 +50,64 @@ data class ConnectionState(
     val hubName: String? = null,
 )
 
+/** The steps a heater command goes through, in the order the progress strip shows them. */
+enum class CommandStep(val label: String) {
+    RECEIVED("Hub received"),
+    QUEUED("Waiting for Bluetooth"),
+    CONNECTING("Connecting to heater"),
+    WRITING("Writing"),
+    VERIFYING("Verifying"),
+    DONE("Done"),
+}
+
+/** The step a raw stage name belongs to; "owner: " prefixes (mirrored from a peer hub) are ignored. */
+fun commandStep(stage: String): CommandStep? = when (stage.removePrefix(CommandTracker.OWNER_PREFIX).lowercase()) {
+    CommandTracker.RECEIVED -> CommandStep.RECEIVED
+    CommandTracker.QUEUED -> CommandStep.QUEUED
+    CommandTracker.CONNECTING -> CommandStep.CONNECTING
+    CommandTracker.WRITING -> CommandStep.WRITING
+    CommandTracker.VERIFYING -> CommandStep.VERIFYING
+    CommandTracker.DONE -> CommandStep.DONE
+    else -> null
+}
+
+/**
+ * Progress of the command running for one heater, as both the remote hub client and the local BLE
+ * path report it. [stage] is the current raw stage, [stages] the history; the screens render the
+ * ordered [CommandStep]s with a tick for the ones already passed.
+ */
+data class CommandUi(
+    val id: String = "",
+    /** Human text of the command, e.g. "Set 21 °C". */
+    val action: String = "",
+    val stages: List<String> = emptyList(),
+    val stage: String = CommandTracker.RECEIVED,
+    /** Epoch ms when the command was accepted. */
+    val startedTs: Long = 0,
+    val done: Boolean = false,
+    val failed: Boolean = false,
+    val error: String? = null,
+) {
+    /** Furthest step reached (the strip highlights it). */
+    val step: CommandStep
+        get() = stages.mapNotNull { commandStep(it) }.maxByOrNull { it.ordinal } ?: CommandStep.RECEIVED
+
+    /** Still in flight: the controls for this heater stay disabled. */
+    val running: Boolean get() = !done && !failed
+}
+
+/** A hub command as the app sees it (GET /api/commands/<id>). */
+fun commandUi(dto: CommandDto): CommandUi = CommandUi(
+    id = dto.commandId,
+    action = dto.action,
+    stages = dto.stages.map { it.stage },
+    stage = dto.stage,
+    startedTs = dto.createdTs,
+    done = dto.done,
+    failed = dto.failed,
+    error = dto.error,
+)
+
 /**
  * What the heater screens read and command. [LocalHeaterSource] drives the BLE radios and the app
  * database; [RemoteRepository] polls another phone's hub over HTTP. Mode strings are the hub's.
@@ -55,6 +115,8 @@ data class ConnectionState(
 interface HeaterSource {
     val heaters: StateFlow<List<HeaterView>>
     val connection: StateFlow<ConnectionState>
+    /** Commands in flight (or just finished/failed), keyed by [HeaterView.key]. */
+    val commands: StateFlow<Map<String, CommandUi>>
     /** True when the data comes from a hub over HTTP: no BLE, no timer editing, no heater clock. */
     val isRemote: Boolean
     /** Timer editing needs a BLE link to the heater itself. */

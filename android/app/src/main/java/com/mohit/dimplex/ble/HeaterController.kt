@@ -12,6 +12,7 @@ import com.mohit.dimplex.data.HeaterStore
 import com.mohit.dimplex.data.Reading
 import com.mohit.dimplex.data.RssiSample
 import com.mohit.dimplex.data.Settings
+import com.mohit.dimplex.hub.CommandTracker
 import com.mohit.dimplex.hub.HubLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -41,42 +42,55 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
     private fun setStatus(id: String, f: (LinkStatus) -> LinkStatus) =
         _status.update { it + (id to f(it[id] ?: LinkStatus())) }
 
-    private suspend fun <T> withHeater(h: HeaterConfig, block: suspend (GattSession) -> T): T = BleLock.mutex.withLock {
-        val a = adapter ?: throw GattException("no bluetooth adapter")
-        if (!a.isEnabled) throw GattException("bluetooth off")
-        val device = a.getRemoteDevice(h.address)
-        setStatus(h.id) { it.copy(busy = true) }
-        try {
-            if (!Pairing.ensureBonded(ctx, device, h.label, h.pin)) throw GattException("pairing failed")
-            var last: Throwable? = null
-            // First connection attempt sometimes fails; retry with short backoff.
-            for (attempt in 0 until 3) {
-                if (attempt > 0) delay(1_000L * attempt * attempt + 500)
-                val s = try { GattSession.open(ctx, device) } catch (e: CancellationException) { throw e } catch (e: Throwable) {
-                    last = e; Log.w(TAG, "${h.label}: connect attempt ${attempt + 1} failed: ${e.message}")
-                    HubLog.warn(HubLog.BLE, "connect attempt ${attempt + 1} failed: ${e.message}", h.label)
-                    continue
+    /**
+     * Run [block] holding the Bluetooth lock. [onStage] reports progress to the caller (the hub's
+     * command tracker, or the app's local command UI): queued while waiting for the Bluetooth lock,
+     * then connecting. The block itself reports writing and verifying.
+     */
+    private suspend fun <T> withHeater(
+        h: HeaterConfig,
+        onStage: (String) -> Unit = {},
+        block: suspend (GattSession) -> T,
+    ): T {
+        onStage(CommandTracker.QUEUED)
+        return BleLock.mutex.withLock {
+            onStage(CommandTracker.CONNECTING)
+            val a = adapter ?: throw GattException("no bluetooth adapter")
+            if (!a.isEnabled) throw GattException("bluetooth off")
+            val device = a.getRemoteDevice(h.address)
+            setStatus(h.id) { it.copy(busy = true) }
+            try {
+                if (!Pairing.ensureBonded(ctx, device, h.label, h.pin)) throw GattException("pairing failed")
+                var last: Throwable? = null
+                // First connection attempt sometimes fails; retry with short backoff.
+                for (attempt in 0 until 3) {
+                    if (attempt > 0) delay(1_000L * attempt * attempt + 500)
+                    val s = try { GattSession.open(ctx, device) } catch (e: CancellationException) { throw e } catch (e: Throwable) {
+                        last = e; Log.w(TAG, "${h.label}: connect attempt ${attempt + 1} failed: ${e.message}")
+                        HubLog.warn(HubLog.BLE, "connect attempt ${attempt + 1} failed: ${e.message}", h.label)
+                        continue
+                    }
+                    try {
+                        val r = block(s)
+                        setStatus(h.id) { it.copy(lastError = null, failures = 0) }
+                        ctx.app.hub.markOk(h)
+                        return@withLock r
+                    } finally {
+                        s.close()
+                    }
                 }
-                try {
-                    val r = block(s)
-                    setStatus(h.id) { it.copy(lastError = null, failures = 0) }
-                    ctx.app.hub.markOk(h)
-                    return@withLock r
-                } finally {
-                    s.close()
+                throw last ?: GattException("connect failed")
+            } catch (e: Throwable) {
+                if (e !is CancellationException) {
+                    val msg = e.message ?: e.javaClass.simpleName
+                    setStatus(h.id) { it.copy(lastError = msg, failures = it.failures + 1) }
+                    HubLog.error(HubLog.BLE, "link failed: $msg", h.label)
+                    ctx.app.hub.markFail(h, msg)
                 }
+                throw e
+            } finally {
+                setStatus(h.id) { it.copy(busy = false) }
             }
-            throw last ?: GattException("connect failed")
-        } catch (e: Throwable) {
-            if (e !is CancellationException) {
-                val msg = e.message ?: e.javaClass.simpleName
-                setStatus(h.id) { it.copy(lastError = msg, failures = it.failures + 1) }
-                HubLog.error(HubLog.BLE, "link failed: $msg", h.label)
-                ctx.app.hub.markFail(h, msg)
-            }
-            throw e
-        } finally {
-            setStatus(h.id) { it.copy(busy = false) }
         }
     }
 
@@ -128,8 +142,11 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
         return r
     }
 
-    suspend fun poll(h: HeaterConfig): Reading {
-        val r = withHeater(h) { readAll(h, it) }
+    suspend fun poll(h: HeaterConfig, onStage: (String) -> Unit = {}): Reading {
+        val r = withHeater(h, onStage) { s ->
+            onStage(CommandTracker.VERIFYING)
+            readAll(h, s)
+        }
         HubLog.info(
             HubLog.BLE,
             "poll ok: mode=${if (r.off) "off" else r.mode} target=${r.setpoint} room=${r.roomTemp} " +
@@ -140,11 +157,13 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
     }
 
     /** Set target temperature (leaves Frost first by switching to Eco), then read back. */
-    suspend fun setTemp(h: HeaterConfig, temp: Int): Reading = withHeater(h) { s ->
+    suspend fun setTemp(h: HeaterConfig, temp: Int, onStage: (String) -> Unit = {}): Reading = withHeater(h, onStage) { s ->
         val t = temp.coerceIn(Dimplex.MIN_TEMP, Dimplex.MAX_TEMP)
         val mode = runCatching { Dimplex.u8(s.read(Dimplex.HEATING_MODE), 0) }.getOrNull()
+        onStage(CommandTracker.WRITING)
         if (mode == Dimplex.MODE_FROST || mode == Dimplex.MODE_TIMER) s.write(Dimplex.HEATING_MODE, Dimplex.modeCmd(Dimplex.MODE_ECO))
         s.write(Dimplex.TARGET_TEMP, Dimplex.tempCmd(t))
+        onStage(CommandTracker.VERIFYING)
         readAll(h, s)
     }
 
@@ -152,7 +171,8 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
      * Set mode. Manual/Eco are distinguished by setpoint on these heaters, so we also nudge the setpoint
      * into the right band if needed (Manual >= 20, Eco <= 19).
      */
-    suspend fun setMode(h: HeaterConfig, mode: Int): Reading = withHeater(h) { s ->
+    suspend fun setMode(h: HeaterConfig, mode: Int, onStage: (String) -> Unit = {}): Reading = withHeater(h, onStage) { s ->
+        onStage(CommandTracker.WRITING)
         s.write(Dimplex.HEATING_MODE, Dimplex.modeCmd(mode))
         if (mode == Dimplex.MODE_MANUAL || mode == Dimplex.MODE_ECO) {
             val sp = runCatching { Dimplex.le16(s.read(Dimplex.TARGET_TEMP)) }.getOrNull()
@@ -161,6 +181,7 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
                 if (mode == Dimplex.MODE_ECO && sp > 19) s.write(Dimplex.TARGET_TEMP, Dimplex.tempCmd(19))
             }
         }
+        onStage(CommandTracker.VERIFYING)
         readAll(h, s)
     }
 
@@ -184,10 +205,12 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
     }
 
     /** True off: write the off schedule to all 7 days, then switch to User Timer. Overwrites the timer schedule. */
-    suspend fun off(h: HeaterConfig): Reading = withHeater(h) { s ->
+    suspend fun off(h: HeaterConfig, onStage: (String) -> Unit = {}): Reading = withHeater(h, onStage) { s ->
+        onStage(CommandTracker.WRITING)
         for (day in 0..6) { s.write(Dimplex.SCHEDULE, Dimplex.offScheduleCmd(day)); kotlinx.coroutines.delay(300) }
         s.write(Dimplex.HEATING_MODE, Dimplex.timerCmd())
         kotlinx.coroutines.delay(500)
+        onStage(CommandTracker.VERIFYING)
         readAll(h, s)
     }
 

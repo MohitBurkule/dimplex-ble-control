@@ -2,6 +2,8 @@ package com.mohit.dimplex.data
 
 import com.mohit.dimplex.DimplexApp
 import com.mohit.dimplex.ble.Dimplex
+import com.mohit.dimplex.hub.CommandTracker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -13,6 +15,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -27,6 +30,8 @@ class LocalHeaterSource(private val app: DimplexApp) : HeaterSource {
     private val _heaters = MutableStateFlow<List<HeaterView>>(emptyList())
     override val heaters: StateFlow<List<HeaterView>> = _heaters
     override val connection: StateFlow<ConnectionState> = MutableStateFlow(ConnectionState(online = true))
+    private val _commands = MutableStateFlow<Map<String, CommandUi>>(emptyMap())
+    override val commands: StateFlow<Map<String, CommandUi>> = _commands
     override val isRemote = false
     private var job: Job? = null
 
@@ -101,20 +106,67 @@ class LocalHeaterSource(private val app: DimplexApp) : HeaterSource {
     }
 
     override suspend fun setTemp(key: String, temp: Int) {
-        heater(key)?.let { app.controller.setTemp(it, temp) }
+        val h = heater(key) ?: return
+        runCommand(key, "Set $temp °C") { onStage -> app.controller.setTemp(h, temp, onStage) }
     }
 
     override suspend fun setMode(key: String, mode: String) {
         val h = heater(key) ?: return
         if (mode == "off") {
-            app.controller.off(h)
+            runCommand(key, "Mode: Off") { onStage -> app.controller.off(h, onStage) }
             return
         }
-        Dimplex.modeFromName(mode)?.let { app.controller.setMode(h, it) }
+        val m = Dimplex.modeFromName(mode) ?: return
+        runCommand(key, "Mode: " + mode.replaceFirstChar { it.uppercase() }) { onStage ->
+            app.controller.setMode(h, m, onStage)
+        }
     }
 
     override suspend fun refresh(key: String) {
-        heater(key)?.let { app.controller.poll(it) }
+        val h = heater(key) ?: return
+        runCommand(key, "Refresh") { onStage -> app.controller.poll(h, onStage) }
+    }
+
+    /**
+     * Run one BLE command and publish its [CommandTracker] stages in [commands], so local mode shows
+     * the same progress strip as a remote hub. Failures stay visible (with the error) until the next
+     * command for that heater; successes clear the entry.
+     */
+    private suspend fun runCommand(key: String, action: String, block: suspend ((String) -> Unit) -> Unit) {
+        val started = System.currentTimeMillis()
+        _commands.update {
+            it + (key to CommandUi(
+                id = started.toString(),
+                action = action,
+                stages = listOf(CommandTracker.RECEIVED),
+                stage = CommandTracker.RECEIVED,
+                startedTs = started,
+            ))
+        }
+        val onStage: (String) -> Unit = { stage ->
+            _commands.update { m ->
+                m[key]?.let { c -> m + (key to c.copy(stage = stage, stages = c.stages + stage)) } ?: m
+            }
+        }
+        try {
+            block(onStage)
+            _commands.update { it - key }
+        } catch (e: CancellationException) {
+            _commands.update { it - key }
+            throw e
+        } catch (e: Exception) {
+            _commands.update { m ->
+                m[key]?.let { c ->
+                    m + (key to c.copy(
+                        stage = CommandTracker.FAILED,
+                        stages = c.stages + CommandTracker.FAILED,
+                        failed = true,
+                        error = e.message ?: e.javaClass.simpleName,
+                    ))
+                } ?: m
+            }
+            throw e
+        }
     }
 
     private fun heater(key: String) = app.heaters.byId(key) ?: app.heaters.byLabel(key)
