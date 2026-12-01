@@ -16,7 +16,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 data class LinkStatus(
@@ -27,12 +26,12 @@ data class LinkStatus(
 )
 
 /**
- * All heater I/O goes through here. A single global mutex ensures only one GATT connection at a time;
- * each operation connects, does its work, and disconnects so other clients (the Dimplex phone app) can connect.
+ * All heater I/O goes through here. The shared [BleLock] mutex ensures only one GATT connection at a
+ * time — polling, UI, Tasker and the hub server all queue here; each operation connects, does its work,
+ * and disconnects so other clients (the Dimplex phone app) can connect.
  */
 @SuppressLint("MissingPermission")
 class HeaterController(private val ctx: Context, private val db: AppDb, private val store: HeaterStore, private val settings: Settings) {
-    private val lock = Mutex()
     private val _status = MutableStateFlow<Map<String, LinkStatus>>(emptyMap())
     val status: StateFlow<Map<String, LinkStatus>> = _status
     private val adapter get() = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
@@ -40,7 +39,7 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
     private fun setStatus(id: String, f: (LinkStatus) -> LinkStatus) =
         _status.update { it + (id to f(it[id] ?: LinkStatus())) }
 
-    private suspend fun <T> withHeater(h: HeaterConfig, block: suspend (GattSession) -> T): T = lock.withLock {
+    private suspend fun <T> withHeater(h: HeaterConfig, block: suspend (GattSession) -> T): T = BleLock.mutex.withLock {
         val a = adapter ?: throw GattException("no bluetooth adapter")
         if (!a.isEnabled) throw GattException("bluetooth off")
         val device = a.getRemoteDevice(h.address)

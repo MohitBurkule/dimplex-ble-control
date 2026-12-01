@@ -29,4 +29,16 @@ class Settings(context: Context) {
     var serviceEnabled: Boolean
         get() = p.getBoolean("service", false)
         set(v) = p.edit().putBoolean("service", v).apply()
+
+    /** Hub mode: serve the web page + JSON API on [hubPort] from the tracking service. */
+    var hubEnabled: Boolean
+        get() = p.getBoolean("hub", false)
+        set(v) = p.edit().putBoolean("hub", v).apply()
+    var hubPort: Int
+        get() = p.getInt("hub_port", 8080)
+        set(v) = p.edit().putInt("hub_port", v.coerceIn(1024, 65535)).apply()
+    /** Bearer token for /api/*; empty = no auth (Tailscale is the boundary). */
+    var hubToken: String
+        get() = p.getString("hub_token", "") ?: ""
+        set(v) = p.edit().putString("hub_token", v.trim()).apply()
 }

@@ -1,5 +1,7 @@
 package com.mohit.dimplex.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,6 +21,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -32,6 +35,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.mohit.dimplex.app
+import com.mohit.dimplex.hub.hubUrls
 import com.mohit.dimplex.service.TrackerService
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -46,6 +50,9 @@ fun SettingsScreen(nav: NavController) {
     var poll by remember { mutableStateOf(s.pollSeconds.toString()) }
     var avg by remember { mutableStateOf(s.avgHours.toString()) }
     var secret by remember { mutableStateOf(s.taskerSecret) }
+    var hub by remember { mutableStateOf(s.hubEnabled) }
+    var hubPort by remember { mutableStateOf(s.hubPort.toString()) }
+    var hubToken by remember { mutableStateOf(s.hubToken) }
 
     Scaffold(topBar = {
         TopAppBar(title = { Text("Settings") },
@@ -68,6 +75,33 @@ fun SettingsScreen(nav: NavController) {
             OutlinedTextField(secret, { secret = it; s.taskerSecret = it }, label = { Text("Tasker shared secret (empty = disabled)") },
                 singleLine = true, modifier = Modifier.fillMaxWidth())
             Text("Tasker intents: see docs/tasker.md. Poll interval changes apply after the next cycle.", style = MaterialTheme.typography.bodySmall)
+
+            Text("Phone as hub", style = MaterialTheme.typography.titleSmall)
+            Toggle("Hub mode (web page + API)", hub) { on ->
+                hub = on; s.hubEnabled = on
+                if (on && !service) { service = true; s.serviceEnabled = true }
+                if (service) TrackerService.reloadHub(ctx)
+            }
+            OutlinedTextField(hubPort, { t ->
+                hubPort = t
+                val v = t.toIntOrNull()
+                if (v != null && v in 1024..65535 && v != s.hubPort) { s.hubPort = v; if (hub) TrackerService.reloadHub(ctx) }
+            }, label = { Text("Hub port (1024–65535)") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(hubToken, { hubToken = it; s.hubToken = it }, label = { Text("Hub token (empty = no auth)") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            if (hub) {
+                val urls = remember(hub, hubPort) { hubUrls(s.hubPort) }
+                Text(if (urls.isEmpty()) "No network address yet (Wi-Fi off?)" else "Reachable at:", style = MaterialTheme.typography.bodyMedium)
+                urls.forEach { Text(if (hubToken.isEmpty()) it else "$it/?token=…", style = MaterialTheme.typography.bodySmall) }
+            }
+            TextButton(onClick = {
+                runCatching {
+                    ctx.startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}")))
+                }
+            }) { Text("Disable battery optimisation for this app") }
+            Text("Hub mode keeps serving with the screen off: leave the phone plugged in, exempt it from battery " +
+                "optimisation and reach it over Wi-Fi/Tailscale. The token takes effect when hub mode is toggled.", style = MaterialTheme.typography.bodySmall)
         }
     }
 }

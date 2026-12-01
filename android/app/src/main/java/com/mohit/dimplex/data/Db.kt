@@ -57,6 +57,17 @@ interface ReadingDao {
     @Query("SELECT * FROM readings WHERE (:id IS NULL OR heaterId = :id) ORDER BY ts")
     suspend fun all(id: String?): List<Reading>
 
+    /** Newest reading of one heater (hub status); null if it was never polled. */
+    @Query("SELECT * FROM readings WHERE heaterId = :id ORDER BY ts DESC LIMIT 1")
+    suspend fun latest(id: String): Reading?
+
+    /** Closed window of readings, oldest first (hub history). */
+    @Query("SELECT * FROM readings WHERE heaterId = :id AND ts >= :since ORDER BY ts")
+    suspend fun since(id: String, since: Long): List<Reading>
+
+    @Query("SELECT AVG(roomTemp) FROM readings WHERE heaterId = :id AND ts >= :since AND roomTemp IS NOT NULL")
+    suspend fun avgRoomTempFor(id: String, since: Long): Double?
+
     @Query("DELETE FROM readings WHERE ts < :before")
     suspend fun prune(before: Long)
 }
@@ -77,6 +88,14 @@ interface RssiDao {
 
     @Query("SELECT * FROM rssi WHERE (:id IS NULL OR heaterId = :id) ORDER BY ts")
     suspend fun all(id: String?): List<RssiSample>
+
+    /** Newest RSSI sample of one heater (hub status); null if none yet. */
+    @Query("SELECT rssi FROM rssi WHERE heaterId = :id ORDER BY ts DESC LIMIT 1")
+    suspend fun latestRssi(id: String): Int?
+
+    /** Closed window of RSSI samples, oldest first (hub history). */
+    @Query("SELECT * FROM rssi WHERE heaterId = :id AND ts >= :since ORDER BY ts")
+    suspend fun since(id: String, since: Long): List<RssiSample>
 
     @Query("DELETE FROM rssi WHERE ts < :before")
     suspend fun prune(before: Long)

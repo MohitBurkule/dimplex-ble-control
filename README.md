@@ -21,6 +21,22 @@ Heaters accept one connection at a time; the CLI disconnects after each command 
 ## Android
 `android/` — built by GitHub Actions; download the APK from the workflow artifacts or Releases. See `docs/tasker.md` and `docs/roadmap.md`.
 
+### Phone as hub
+A spare Android phone left plugged in at home can be the heater hub: it owns the BLE links and serves the
+same web page and JSON API as `cli/hub.py` on port 8080, so your everyday phone only needs a browser.
+
+1. Install [Tailscale](https://tailscale.com/) and this app on the spare phone, sign both into the same tailnet.
+2. Open the app, import your `heaters.json` (Heat heaters screen) and check that polling works.
+3. Settings → **Hub mode** on; set the port (default 8080) and optionally a **Hub token** (then the page is
+   `http://<tailscale-name>:8080/?token=<token>`). The screen lists the URLs it is reachable at.
+4. Tap **Disable battery optimisation for this app** and accept, so Android does not freeze the service with the screen off.
+5. Keep the phone plugged in and centrally placed (it needs Bluetooth range to every heater).
+6. From your phone's browser open `http://<tailscale-name>:8080`.
+
+Heaters accept one BLE connection at a time, so close this app on the other phones at home (or turn their
+tracking service off): the hub must be the only client. Commands from the page and the hub's polling share
+one queue, so they never collide with each other.
+
 ## Heater simulator (test without hardware)
 `sim/heater_sim.py` turns a Linux laptop into a fake heater over BLE, speaking the same protocol
 (modes, Eco/Manual by setpoint, timer schedule + "off" schedule, element demand, room temperature
