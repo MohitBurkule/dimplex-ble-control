@@ -50,13 +50,25 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         askedBt = false
-        ensureBluetoothOn()
+        if (app.settings.remoteEnabled) {
+            // Remote mode: this phone only reads another hub's JSON API, so it never scans BLE here.
+            TrackerService.stop(this)
+        } else {
+            ensureBluetoothOn()
+        }
+        app.startSource()
+    }
+
+    // Remote polling only runs while the app is visible; the background service owns local polling.
+    override fun onStop() {
+        app.stopSource()
+        super.onStop()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        permLauncher.launch(requiredPermissions())
+        if (!app.settings.remoteEnabled) permLauncher.launch(requiredPermissions())
         setContent { AppTheme { AppNav() } }
     }
 
@@ -93,5 +105,6 @@ fun AppNav() {
         composable("timeline") { TimelineScreen(nav) }
         composable("timer/{id}") { TimerScreen(nav, it.arguments?.getString("id") ?: "") }
         composable("discover") { DiscoverScreen(nav) }
+        composable("logs") { LogsScreen(nav) }
     }
 }

@@ -39,6 +39,8 @@ class TrackerService : LifecycleService() {
     private var pollText = "Starting…"
     /** True while hub mode runs, so we only log real transitions. */
     private var hubWasOn = false
+    /** Remote hub mode: this phone is a client of another hub, so it must not touch Bluetooth. */
+    private val remoteMode get() = app.settings.remoteEnabled
 
     override fun onCreate() {
         super.onCreate()
@@ -50,7 +52,7 @@ class TrackerService : LifecycleService() {
         scanner = RssiScanner(this, app.db, lifecycleScope)
         lifecycleScope.launch {
             app.heaters.list.collectLatest { list ->
-                if (app.settings.scanEnabled) scanner.start(list.map { it.address }.toSet()) else scanner.stop()
+                if (app.settings.scanEnabled && !remoteMode) scanner.start(list.map { it.address }.toSet()) else scanner.stop()
             }
         }
         lifecycleScope.launch {
@@ -69,7 +71,7 @@ class TrackerService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
-            ACTION_REFRESH -> { nextTry.clear(); startPolling() }
+            ACTION_REFRESH -> if (!remoteMode) { nextTry.clear(); startPolling() }
             ACTION_HUB -> syncHub()
         }
         return START_STICKY
@@ -79,6 +81,11 @@ class TrackerService : LifecycleService() {
         pollJob?.cancel()
         pollJob = lifecycleScope.launch {
             while (true) {
+                if (remoteMode) {
+                    update("remote hub mode · local polling off")
+                    delay(30_000L)
+                    continue
+                }
                 val now = System.currentTimeMillis()
                 // A heater accepts one connection: only the owning hub may poll it.
                 app.controller.pollAll(skip = { (nextTry[it.id] ?: 0) > now || (hub != null && !app.hub.isOwner(it.label)) })

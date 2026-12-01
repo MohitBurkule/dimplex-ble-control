@@ -1,5 +1,6 @@
 package com.mohit.dimplex.ui
 
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -21,9 +22,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -34,59 +37,108 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.mohit.dimplex.app
+import com.mohit.dimplex.data.HistoryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import kotlin.math.abs
 
+/**
+ * One heater in depth: temperature and radio history plus the controls the mode allows. History
+ * comes from the same [com.mohit.dimplex.data.HeaterSource] the dashboard uses, so a remote hub's
+ * GET /api/history feeds the identical charts.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DetailScreen(nav: NavController, id: String) {
     val ctx = LocalContext.current
     val app = ctx.app
-    val h = app.heaters.byId(id)
+    val source = app.source
+    val remote = source.isRemote
+    val all by source.heaters.collectAsState()
+    // The route argument is percent-encoded on the way in; match it raw, decoded or by label.
+    val decoded = Uri.decode(id)
+    val view = all.firstOrNull { it.key == id || it.key == decoded }
+        ?: all.firstOrNull { it.label.equals(id, true) || it.label.equals(decoded, true) }
+    val key = view?.key ?: decoded
+    val status by app.controller.status.collectAsState()
     val ranges = listOf("6h" to 6, "24h" to 24, "7d" to 168, "30d" to 720)
     var hours by remember { mutableIntStateOf(24) }
     val now = rememberNow(30_000)
-    val since = remember(hours, now / 60_000) { System.currentTimeMillis() - hours * 3600_000L }
-    val readings by remember(id, since) { app.db.readings().history(id, since) }.collectAsState(initial = emptyList())
-    val rssi by remember(id, since) { app.db.rssi().history(id, since) }.collectAsState(initial = emptyList())
-    val status by app.controller.status.collectAsState()
-    val st = status[id]
+    var points by remember(key, hours) { mutableStateOf<List<HistoryPoint>>(emptyList()) }
+    var historyError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(key, hours, now / 60_000) {
+        try {
+            points = source.history(key, hours)
+            historyError = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            historyError = e.message ?: "history unavailable"
+        }
+    }
+
     fun run(desc: String, block: suspend () -> Unit) = scope.launch {
         try { block() } catch (e: Exception) { Toast.makeText(ctx, "$desc failed: ${e.message}", Toast.LENGTH_LONG).show() }
     }
 
     Scaffold(topBar = {
-        TopAppBar(title = { Text(h?.label ?: id) }, navigationIcon = {
+        TopAppBar(title = { Text(view?.label ?: decoded) }, navigationIcon = {
             IconButton(onClick = { nav.popBackStack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         }, actions = {
-            androidx.compose.material3.TextButton(onClick = { nav.navigate("timer/$id") }) { Text("Timer") }
-            ExportButton(id)
+            if (source.supportsTimer) {
+                androidx.compose.material3.TextButton(onClick = { nav.navigate("timer/" + Uri.encode(key)) }) { Text("Timer") }
+            }
+            if (!remote) ExportButton(key)
         })
     }) { pad ->
         Column(Modifier.fillMaxSize().padding(pad).padding(12.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ranges.forEach { (n, v) -> FilterChip(selected = hours == v, onClick = { hours = v }, label = { Text(n) }) }
             }
-            val temps = readings.mapNotNull { it.roomTemp }
+            historyError?.let { Text("History unavailable: $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+
+            val temps = points.mapNotNull { it.room }
             Text(
                 if (temps.isEmpty()) "Room temp: no data in range"
                 else "Room temp  min %.1f · avg %.1f · max %.1f °C  (%d samples)".format(temps.min(), temps.average(), temps.max(), temps.size),
                 style = MaterialTheme.typography.titleSmall,
             )
+            val since = now - hours * 3_600_000L
             LineChart("Temperature", listOf(
-                Series("room", Color(0xFFE53935), readings.mapNotNull { r -> r.roomTemp?.let { r.ts to it } }),
-                Series("setpoint", Color(0xFF1E88E5), readings.mapNotNull { r -> r.setpoint?.let { r.ts to it.toDouble() } }, stepped = true),
+                Series("room", Color(0xFFE53935), points.mapNotNull { p -> p.room?.let { p.ts to it } }),
+                Series("setpoint", Color(0xFF1E88E5), points.mapNotNull { p -> p.target?.let { p.ts to it.toDouble() } }, stepped = true),
             ), since, now, "°C")
-            LineChart("RSSI", listOf(
-                Series("adv", Color(0xFF43A047), rssi.filter { it.source == "adv" }.map { it.ts to it.rssi.toDouble() }),
-                Series("connected", Color(0xFFFB8C00), rssi.filter { it.source == "conn" }.map { it.ts to it.rssi.toDouble() }),
-            ), since, now, "dBm")
+            if (points.any { it.rssi != null }) {
+                LineChart("Radio", listOf(
+                    Series("rssi", Color(0xFF43A047), points.mapNotNull { p -> p.rssi?.let { p.ts to it } }),
+                ), since, now, "dBm")
+            }
 
-            if (h != null) {
+            if (view != null) {
+                Text(
+                    (if (view.mode == "off") "Off" else "Target ${view.setpoint ?: "?"} °C · ${view.mode}") +
+                        (view.watts?.let { if (it > 0) " · ~$it W" else "" } ?: "") +
+                        (if (view.heating == true) " · heating" else "") +
+                        (if (view.stale) " · stale" else "") +
+                        (view.owner?.let { " · hub $it" } ?: ""),
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { run("Set temp") { source.setTemp(view.key, (view.setpoint ?: 20) - 1) } }) { Text("−1 °C") }
+                    OutlinedButton(onClick = { run("Set temp") { source.setTemp(view.key, (view.setpoint ?: 20) + 1) } }) { Text("+1 °C") }
+                    OutlinedButton(onClick = { run("Refresh") { source.refresh(view.key) } }) { Text("Refresh") }
+                }
+                view.error?.let { Text("Last error: $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            }
+
+            if (!remote && view != null) {
                 Text("Heater clock", style = MaterialTheme.typography.titleMedium)
-                val clock = st?.clock; val at = st?.clockReadAt
+                val st = status[view.key]
+                val clock = st?.clock
+                val at = st?.clockReadAt
                 if (clock == null || at == null) Text("Not read yet (refresh)")
                 else {
                     val drift = (clock - at) / 1000
@@ -94,14 +146,18 @@ fun DetailScreen(nav: NavController, id: String) {
                     Text("${fmt.format(clock)}  ·  drift ${if (drift >= 0) "+" else "−"}${fmtDuration(abs(drift))}  (read ${ageText(at, now)})")
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { run("Sync clock") { app.controller.syncClock(h) } }) { Text("Sync clock") }
-                    OutlinedButton(onClick = { run("Refresh") { app.controller.poll(h) } }) { Text("Refresh") }
+                    val heater = app.heaters.byId(view.key)
+                    OutlinedButton(onClick = { run("Sync clock") { heater?.let { app.controller.syncClock(it) } } }) { Text("Sync clock") }
                 }
 
                 Text("Adaptive settings", style = MaterialTheme.typography.titleMedium)
-                ToggleRow("Adaptive start (pre-emptive heating)", st?.preemptive) { on -> run("Adaptive start") { app.controller.setPreemptive(h, on) } }
-                ToggleRow("Open window detection", st?.openWindow) { on -> run("Open window") { app.controller.setOpenWindow(h, on) } }
-                st?.model?.let { Text("Model: $it · ${h.address}", style = MaterialTheme.typography.labelSmall) }
+                ToggleRow("Adaptive start (pre-emptive heating)", st?.preemptive) { on ->
+                    run("Adaptive start") { app.heaters.byId(view.key)?.let { app.controller.setPreemptive(it, on) } }
+                }
+                ToggleRow("Open window detection", st?.openWindow) { on ->
+                    run("Open window") { app.heaters.byId(view.key)?.let { app.controller.setOpenWindow(it, on) } }
+                }
+                st?.model?.let { Text("Model: $it · ${app.heaters.byId(view.key)?.address ?: ""}", style = MaterialTheme.typography.labelSmall) }
             }
         }
     }

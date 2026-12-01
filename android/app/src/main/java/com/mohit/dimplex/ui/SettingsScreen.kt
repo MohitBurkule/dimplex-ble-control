@@ -18,6 +18,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
@@ -26,10 +27,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,11 +41,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.mohit.dimplex.app
+import com.mohit.dimplex.data.normalizeHubUrl
 import com.mohit.dimplex.hub.HubDto
 import com.mohit.dimplex.hub.hubUrls
 import com.mohit.dimplex.service.TrackerService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -63,7 +69,14 @@ fun SettingsScreen(nav: NavController) {
     var hubName by remember { mutableStateOf(s.hubName) }
     var peers by remember { mutableStateOf(s.peerHubsRaw) }
     var tele by remember { mutableStateOf<HubDto?>(null) }
+    var remote by remember { mutableStateOf(s.remoteEnabled) }
+    var remoteUrl by remember { mutableStateOf(s.remoteUrlRaw) }
+    var remoteToken by remember { mutableStateOf(s.remoteToken) }
+    var testResult by remember { mutableStateOf<String?>(null) }
+    var testing by remember { mutableStateOf(false) }
     val owners = remember { mutableStateMapOf<String, String>() }
+    val scope = rememberCoroutineScope()
+    val remoteConn by ctx.app.remote.connection.collectAsState()
 
     LaunchedEffect(hub) {
         if (!hub) {
@@ -99,9 +112,64 @@ fun SettingsScreen(nav: NavController) {
             Text("Tasker intents: see docs/tasker.md. Poll interval changes apply after the next cycle.", style = MaterialTheme.typography.bodySmall)
 
             HorizontalDivider()
+            Text("Remote hub", style = MaterialTheme.typography.titleSmall)
+            Text("Use another phone's hub (its BLE links and database) instead of this phone's radios. " +
+                "Local tracking and hub mode must be off while this is on.", style = MaterialTheme.typography.bodySmall)
+            Toggle("Remote hub mode", remote) { on ->
+                remote = on
+                s.remoteEnabled = on
+                if (on) {
+                    if (hub) { hub = false; s.hubEnabled = false }
+                    if (service) { service = false; s.serviceEnabled = false }
+                    TrackerService.stop(ctx)
+                    testResult = null
+                }
+                ctx.app.startSource()
+            }
+            OutlinedTextField(remoteUrl, { remoteUrl = it; s.remoteUrlRaw = it },
+                label = { Text("Hub address (100.x.y.z, name.tailnet.ts.net or http://host:port)") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            val normalized = normalizeHubUrl(remoteUrl)
+            Text(if (normalized.isEmpty()) "http://<address>:8080 is assumed" else "Will use $normalized",
+                style = MaterialTheme.typography.bodySmall)
+            OutlinedTextField(remoteToken, { remoteToken = it; s.remoteToken = it },
+                label = { Text("Hub token (empty = that hub has no auth)") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        testing = true
+                        testResult = null
+                        scope.launch {
+                            val result = try {
+                                ctx.app.remote.test(remoteUrl, remoteToken)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                "Failed: " + (e.message ?: e.javaClass.simpleName)
+                            }
+                            testResult = result
+                            testing = false
+                        }
+                    },
+                    enabled = !testing,
+                ) { Text(if (testing) "Testing…" else "Test connection") }
+                if (remote) {
+                    Text(
+                        if (remoteConn.online) "online" + (remoteConn.hubName?.let { " · $it" } ?: "") else "offline",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (remoteConn.online) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+            testResult?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+
+            HorizontalDivider()
             Text("Phone as hub", style = MaterialTheme.typography.titleSmall)
             Toggle("Hub mode (web page + API)", hub) { on ->
                 hub = on; s.hubEnabled = on
+                // One phone cannot be the hub and a remote client of another hub at the same time.
+                if (on && remote) { remote = false; s.remoteEnabled = false }
                 if (on && !service) { service = true; s.serviceEnabled = true }
                 if (service) TrackerService.reloadHub(ctx)
             }

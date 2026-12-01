@@ -82,6 +82,27 @@ Ownership changes are logged. Non-owners do not connect: they serve the owner's 
 every reachable peer, and `GET /api/history` takes an optional `hubId` filter because every reading row now
 carries the id of the hub that recorded it.
 
+### Control from afar
+When you are away from home the everyday phone has no Bluetooth reach to the heaters, so it can use the
+hub instead of the radios:
+
+1. Settings → **Remote hub**: enter the hub's Tailscale address (`100.x.y.z`, `name.tailnet.ts.net`, or a
+   full `http://host:port`; the scheme defaults to `http` and the port to `8080`), the same **Hub token**
+   if you set one, and turn **Remote hub mode** on.
+2. Tap **Test connection**: it shows the hub's name, battery percentage and heater count, or the error.
+3. The app now stops BLE scanning and local polling, polls `GET /api/status` every 15 s while it is on
+   screen, and shows the same dashboard cards from the hub's data: room temperature, target, mode
+   (including Off), heating/watts, owning hub and age. When the hub cannot be reached the last data stays
+   on screen, marked stale, behind a **Hub unreachable** banner.
+4. Detail keeps working: the chart loads `GET /api/history?heater=<label>&hours=<range>`. Temperature and
+   mode changes (`POST /api/heater/<label>/{temp,mode}`, `refresh`) apply to the real heater and the reply
+   refreshes the screen; failures appear as a Toast with the hub's message.
+5. A **Hubs** card lists every hub from `GET /api/hubs` (battery, charging, Wi-Fi, Tailscale, version), and
+   the info icon opens a **Hub logs** screen over `GET /api/logs`.
+
+Remote mode and hub mode are mutually exclusive on one phone: enabling one turns the other off. Turning
+remote mode off restores local BLE polling and the local database exactly as before.
+
 ## Heater simulator (test without hardware)
 `sim/heater_sim.py` turns a Linux laptop into a fake heater over BLE, speaking the same protocol
 (modes, Eco/Manual by setpoint, timer schedule + "off" schedule, element demand, room temperature

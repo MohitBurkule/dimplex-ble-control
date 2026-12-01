@@ -82,7 +82,9 @@ private val PRESETS = listOf(
 @Composable
 fun TimerScreen(nav: NavController, id: String) {
     val app = LocalContext.current.app
-    val h = app.heaters.byId(id)
+    // The route argument may still be percent-encoded depending on how the caller navigated.
+    val h = app.heaters.byId(id) ?: app.heaters.byId(android.net.Uri.decode(id))
+        ?: app.heaters.byLabel(android.net.Uri.decode(id))
     val scope = rememberCoroutineScope()
     val days = remember { List(7) { mutableStateListOf<SlotText>() } }
     var perDay by remember { mutableStateOf(false) }

@@ -45,6 +45,24 @@ class Settings(context: Context) {
         get() = p.getString("hub_token", "") ?: ""
         set(v) = record("hub_token", v.trim()) { it.putString("hub_token", v.trim()) }
 
+    /** Remote hub client: read and command another phone's hub instead of this phone's radio. */
+    var remoteEnabled: Boolean
+        get() = p.getBoolean("remote", false)
+        set(v) = record("remote", v) { it.putBoolean("remote", v) }
+
+    /** Hub address as typed: 100.x.y.z, name.tailnet.ts.net or a full http(s)://host:port URL. */
+    var remoteUrlRaw: String
+        get() = p.getString("remote_url", "") ?: ""
+        set(v) = record("remote_url", v.trim()) { it.putString("remote_url", v.trim()) }
+
+    /** Bearer token of the remote hub; empty = that hub has no auth (Tailscale is the boundary). */
+    var remoteToken: String
+        get() = p.getString("remote_token", "") ?: ""
+        set(v) = record("remote_token", v.trim()) { it.putString("remote_token", v.trim()) }
+
+    /** Base URL of the remote hub, normalised to scheme://host:port, or "" when unset. */
+    fun remoteBaseUrl(): String = normalizeHubUrl(remoteUrlRaw)
+
     /**
      * Stable identity of this phone as a hub. Generated once and kept forever, so readings and logs
      * stay attributable when several phones act as hubs (and after a rename).
@@ -102,4 +120,37 @@ class Settings(context: Context) {
         if (previous == value) return
         HubLog.info(HubLog.HUB, "setting $key = ${if (key.contains("token") || key.contains("secret")) "…" else value}")
     }
+}
+
+/**
+ * Turn what a user types for a remote hub into "scheme://host:port" with no trailing slash:
+ * "100.101.102.103", "phone.tailnet.ts.net", "http://host", "[fd7a::1]" and full URLs all work.
+ * The scheme defaults to http, the port to 8080 (the hub default).
+ */
+fun normalizeHubUrl(raw: String): String {
+    val text = raw.trim()
+    if (text.isEmpty()) return ""
+    val lower = text.lowercase()
+    val isUrl = lower.startsWith("http://") || lower.startsWith("https://")
+    val scheme = if (lower.startsWith("https://")) "https://" else "http://"
+    val rest = (if (isUrl) text.substringAfter("://") else text).substringBefore('/').substringBefore('?').trim()
+    if (rest.isEmpty()) return ""
+    val hostPort = when {
+        rest.startsWith("[") -> {
+            val close = rest.indexOf(']')
+            if (close < 0) return ""
+            val host = rest.substring(0, close + 1)
+            val port = rest.substring(close + 1).removePrefix(":")
+            host + ":" + (port.takeIf { it.isNotEmpty() && it.all { c -> c.isDigit() } } ?: "8080")
+        }
+        rest.count { it == ':' } == 1 -> {
+            val host = rest.substringBefore(':')
+            val port = rest.substringAfter(':')
+            host + ":" + (port.takeIf { it.isNotEmpty() && it.all { c -> c.isDigit() } } ?: "8080")
+        }
+        // More than one colon and no brackets: a bare IPv6 address.
+        rest.contains(':') -> "[$rest]:8080"
+        else -> "$rest:8080"
+    }
+    return scheme + hostPort
 }
