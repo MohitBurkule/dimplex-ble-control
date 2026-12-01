@@ -95,7 +95,7 @@ object Telemetry {
         val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         val info = runCatching { wm?.connectionInfo }.getOrNull()
         // Without location permission Android returns "<unknown ssid>" and a placeholder MAC.
-        val ssid = info?.SSID?.trim()?.takeIf { it.isNotEmpty() && !it.contains("unknown", ignoreCase = true) }
+        val ssid = info?.ssid?.trim()?.takeIf { it.isNotEmpty() && !it.contains("unknown", ignoreCase = true) }
         val ipInt = info?.ipAddress ?: 0
         val ip = if (ipInt != 0) {
             byteArrayOf(
