@@ -164,6 +164,8 @@ fun DashboardScreen(nav: NavController) {
                     view = v,
                     avgHours = avgHours,
                     now = now,
+                    // Readings older than 3 poll intervals mean the hub stopped refreshing them.
+                    staleAfterMs = 3L * 60_000L * conn.pollIntervalSec.coerceAtLeast(1),
                     cmd = commands[v.key],
                     onOpen = { nav.navigate("detail/" + Uri.encode(v.key)) },
                     onTimer = if (source.supportsTimer) ({ nav.navigate("timer/" + v.key) }) else null,
@@ -227,6 +229,7 @@ private fun HeaterCard(
     view: HeaterView,
     avgHours: Int,
     now: Long,
+    staleAfterMs: Long,
     cmd: CommandUi?,
     onOpen: () -> Unit,
     onTimer: (() -> Unit)?,
@@ -264,8 +267,10 @@ private fun HeaterCard(
             Text(
                 "updated " + (if (view.ts > 0) ageText(view.ts, now) else "never") +
                     (view.owner?.let { "  ·  hub $it" } ?: "") +
-                    (if (view.stale) "  ·  stale" else ""),
+                    (if (view.stale || (view.ts > 0 && now - view.ts > staleAfterMs)) "  ·  stale" else ""),
                 style = MaterialTheme.typography.labelSmall,
+                color = if (view.ts > 0 && now - view.ts > staleAfterMs) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.onSurface,
             )
             view.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall) }
 

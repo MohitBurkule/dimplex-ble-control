@@ -11,6 +11,7 @@ import com.mohit.dimplex.hub.EventDto
 import com.mohit.dimplex.hub.HeaterStatusDto
 import com.mohit.dimplex.hub.HistoryDto
 import com.mohit.dimplex.hub.HubDto
+import com.mohit.dimplex.hub.HubLog
 import com.mohit.dimplex.hub.HubsDto
 import com.mohit.dimplex.hub.ReadingDto
 import com.mohit.dimplex.hub.StatusDto
@@ -21,8 +22,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -35,6 +38,7 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Remote hub client: the everyday phone is away from home, so it reads and commands the heater hub
@@ -50,6 +54,10 @@ import java.net.URLEncoder
  */
 class RemoteRepository(context: Context, private val settings: Settings) : HeaterSource {
     private val ctx = context.applicationContext
+
+    /** The phone's own copy of the hub's history, so charts work while the hub is unreachable. */
+    private val cache = RemoteCache(ctx)
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _heaters = MutableStateFlow<List<HeaterView>>(emptyList())
     override val heaters: StateFlow<List<HeaterView>> = _heaters
@@ -71,6 +79,19 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
     /** Current retry interval while offline; 0 means "online, use [POLL_MS]". */
     private var backoffMs = 0L
 
+    /** heater label -> epoch ms of the last successful hub history sync (the "synced HH:MM" line). */
+    private val lastSync = ConcurrentHashMap<String, Long>()
+
+    /** Background backfill: one coroutine, one pass at a time, at most one pass a minute. */
+    private var backfillJob: Job? = null
+    private val backfillLock = Mutex()
+
+    @Volatile
+    private var lastBackfillTs = 0L
+
+    /** Heaters whose empty cache was already filled once this session, so it is not re-fetched. */
+    private val backfillAttemptedEmpty = mutableSetOf<String>()
+
     override fun start() {
         if (job?.isActive == true) return
         backoffMs = 0L
@@ -84,6 +105,8 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
                 delay(nextDelay())
             }
         }
+        // Remote mode switched on: fill the gaps in the cache straight away.
+        requestBackfill()
     }
 
     override fun stop() {
@@ -91,6 +114,8 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
         job = null
         debounceJob?.cancel()
         debounceJob = null
+        backfillJob?.cancel()
+        backfillJob = null
         unregisterNetworkWatch()
     }
 
@@ -105,6 +130,7 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
             return
         }
         scheduleRefresh()
+        requestBackfill()
     }
 
     /** Debounced immediate refresh: a network change fires several callbacks in a row. */
@@ -170,7 +196,10 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
                     peerJson.decodeFromString(StatusDto.serializer(), get(base, "/api/status", settings.remoteToken))
                 }
                 _heaters.value = dto.heaters.map { view(it) }
-                succeed(dto.hub)
+                succeed(dto)
+                // Every live reading also goes into the cache, so a later outage still has the newest
+                // points (the primary key on (heater, ts, hubId) de-duplicates repeats).
+                withContext(Dispatchers.IO) { cacheStatus(dto) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -221,10 +250,41 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
 
     override suspend fun pollAll() = refreshStatus()
 
+    /**
+     * History for one range: cached points first (instant, and it works while the hub is offline),
+     * then the same range fetched from the hub, upserted into the cache and returned from there —
+     * so the answer is the cache merged with everything the hub has, which retroactively fills the
+     * points this phone never saw.
+     */
+    override fun historyFlow(key: String, hours: Int): Flow<HistoryResult> = flow {
+        val since = rangeStartSec(hours)
+        val cached = withContext(Dispatchers.IO) { cache.range(key, since) }
+        if (cached.isNotEmpty()) {
+            emit(
+                HistoryResult(
+                    points = cached.map { it.historyPoint() },
+                    cachedOnly = false,
+                    cachedCount = cached.size,
+                    syncedTs = lastSync[key],
+                ),
+            )
+        }
+        val merged = withContext(Dispatchers.IO) { fetchIntoCache(key, hours) }
+        val points = (merged ?: cached).map { it.historyPoint() }
+        emit(
+            HistoryResult(
+                points = points,
+                cachedOnly = merged == null,
+                cachedCount = points.size,
+                syncedTs = lastSync[key],
+            ),
+        )
+    }
+
     override suspend fun history(key: String, hours: Int): List<HistoryPoint> = withContext(Dispatchers.IO) {
-        val path = "/api/history?heater=" + URLEncoder.encode(key, "UTF-8").replace("+", "%20") + "&hours=" + hours
-        peerJson.decodeFromString(ListSerializer(HistoryDto.serializer()), get(settings.remoteBaseUrl(), path, settings.remoteToken))
-            .map { HistoryPoint(ts = it.ts * 1000L, room = it.room, target = it.target, heating = it.heating, rssi = it.rssi?.toDouble()) }
+        val since = rangeStartSec(hours)
+        val merged = fetchIntoCache(key, hours) ?: cache.range(key, since)
+        merged.map { it.historyPoint() }
     }
 
     override suspend fun setTemp(key: String, temp: Int) {
@@ -237,6 +297,131 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
 
     override suspend fun refresh(key: String) {
         command(key, "refresh", "{}")
+    }
+
+    // ---- history cache and backfill -----------------------------------------------------------
+
+    /** Unix seconds at the start of a [hours] range ending now. */
+    private fun rangeStartSec(hours: Int): Long =
+        System.currentTimeMillis() / 1000L - hours.coerceAtLeast(1) * 3_600L
+
+    /** GET /api/history for one heater; the rows are already unix seconds. */
+    private fun fetchHistory(key: String, hours: Int): List<CachePoint> {
+        val path = "/api/history?heater=" + URLEncoder.encode(key, "UTF-8").replace("+", "%20") +
+            "&hours=" + hours.coerceAtMost(MAX_HISTORY_HOURS)
+        val body = get(settings.remoteBaseUrl(), path, settings.remoteToken, HISTORY_TIMEOUT_MS)
+        val hubId = _hubs.value.firstOrNull()?.hubId?.takeIf { it.isNotBlank() } ?: DEFAULT_HUB_ID
+        return peerJson.decodeFromString(ListSerializer(HistoryDto.serializer()), body)
+            .map { it.cachePoint(hubId) }
+    }
+
+    /**
+     * Fetch the range, store everything the hub has (which fills the gaps the cache lacks) and
+     * return the merged cache for that range. Null when the hub could not be reached.
+     */
+    private fun fetchIntoCache(key: String, hours: Int): List<CachePoint>? {
+        if (settings.remoteBaseUrl().isEmpty()) return null
+        val points = runCatching { fetchHistory(key, hours) }.getOrElse { e ->
+            if (e is CancellationException) throw e
+            Log.w(TAG, "history $key unavailable: ${e.message}")
+            return null
+        }
+        cache.upsert(key, points)
+        cache.prune()
+        lastSync[key] = System.currentTimeMillis()
+        return cache.range(key, rangeStartSec(hours))
+    }
+
+    /** Append the readings of a status poll into the cache (dedupe by (heater, ts, hubId)). */
+    private fun cacheStatus(dto: StatusDto) {
+        val fallback = _hubs.value.firstOrNull()?.hubId?.takeIf { it.isNotBlank() } ?: DEFAULT_HUB_ID
+        val rows = dto.heaters
+            .mapNotNull { h -> h.reading?.takeIf { it.ts > 0L }?.let { h.label to it } }
+            .groupBy({ it.first }, { it.second })
+        for ((label, readings) in rows) {
+            cache.upsert(
+                label,
+                readings.map { r ->
+                    CachePoint(
+                        ts = r.ts,
+                        room = r.room,
+                        target = r.target,
+                        mode = r.mode,
+                        heating = r.heating,
+                        rssi = r.rssi,
+                        hubId = r.hubId?.takeIf { it.isNotBlank() } ?: fallback,
+                    )
+                },
+            )
+        }
+    }
+
+    /** Start the 10-minute backfill loop (once) and run a pass now. */
+    private fun requestBackfill() {
+        if (backfillJob?.isActive != true) {
+            backfillJob = scope.launch {
+                while (isActive) {
+                    if (_connection.value.online) runCatching { backfillPass() }.onFailure { Log.w(TAG, "backfill: ${it.message}") }
+                    delay(if (_connection.value.online) BACKFILL_EVERY_MS else BACKFILL_RETRY_MS)
+                }
+            }
+        }
+        scope.launch { runCatching { backfillPass() }.onFailure { Log.w(TAG, "backfill: ${it.message}") } }
+    }
+
+    /** At most one pass a minute: the network callback and the loop must not fetch twice. */
+    private suspend fun backfillPass() = backfillLock.withLock {
+        if (!_connection.value.online) return@withLock
+        if (System.currentTimeMillis() - lastBackfillTs < BACKFILL_MIN_INTERVAL_MS) return@withLock
+        lastBackfillTs = System.currentTimeMillis()
+        backfill()
+    }
+
+    /**
+     * Fill the cache for every known heater, one at a time, on IO: from the newest cached point (or
+     * the whole 30-day window when the cache is empty), and back to the oldest hole in the last
+     * 48 h when consecutive points are more than 30 min apart.
+     */
+    private suspend fun backfill() = withContext(Dispatchers.IO) {
+        val labels = _heaters.value.map { it.key }.distinct()
+        if (labels.isEmpty()) return@withContext
+        var refreshed = 0
+        var failed = 0
+        for (label in labels) {
+            if (!_connection.value.online) break
+            val nowSec = System.currentTimeMillis() / 1000L
+            val newest = cache.newestTs(label)
+            val fresh = newest == null && synchronized(backfillAttemptedEmpty) { label in backfillAttemptedEmpty }
+            if (fresh) continue
+            val gapFrom = cache.oldestGapTs(label, GAP_WINDOW_SEC, GAP_SEC)
+            val hours = backfillHours(nowSec, newest, gapFrom)
+            if (newest != null && gapFrom == null && hours <= 1) continue
+            val points = runCatching { fetchHistory(label, hours) }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                null
+            }
+            if (points == null) {
+                failed++
+                continue
+            }
+            if (newest == null) synchronized(backfillAttemptedEmpty) { backfillAttemptedEmpty.add(label) }
+            cache.upsert(label, points)
+            lastSync[label] = System.currentTimeMillis()
+            refreshed++
+        }
+        cache.prune()
+        HubLog.info(
+            HubLog.HUB,
+            "history backfill: $refreshed of ${labels.size} heater(s) refreshed, $failed unreachable",
+        )
+    }
+
+    /** Hours to request so the range reaches the newest point and the oldest interior hole. */
+    private fun backfillHours(nowSec: Long, newestSec: Long?, gapFromSec: Long?): Int {
+        val fromNewest = if (newestSec == null) MAX_HISTORY_HOURS
+        else (((nowSec - newestSec) + 3_599L) / 3_600L + 1L).toInt()
+        val fromGap = gapFromSec?.let { (((nowSec - it) / 3_600L) + 1L).toInt() } ?: 1
+        return maxOf(fromNewest, fromGap, 1).coerceAtMost(MAX_HISTORY_HOURS)
     }
 
     /**
@@ -313,21 +498,29 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
     /** Adopt a whole status snapshot (POST replies from hubs that have no command tracker). */
     private fun adopt(dto: StatusDto) {
         _heaters.value = dto.heaters.map { view(it) }
-        succeed(dto.hub)
+        succeed(dto)
     }
 
-    private fun succeed(hubName: String?) {
+    private fun succeed(dto: StatusDto) {
         val now = System.currentTimeMillis()
+        // Only a real recovery counts: the very first connection is not a "reconnect".
+        val reconnected = !_connection.value.online && _connection.value.offlineSince != null
         _connection.update { c ->
             c.copy(
                 online = true,
                 lastOkTs = now,
                 lastError = null,
                 offlineSince = null,
-                // Only a real recovery counts: the very first connection is not a "reconnect".
-                reconnectedAt = if (!c.online && c.offlineSince != null) now else c.reconnectedAt,
-                hubName = hubName?.takeIf { it.isNotBlank() } ?: c.hubName,
+                reconnectedAt = if (reconnected) now else c.reconnectedAt,
+                hubName = dto.hub.takeIf { it.isNotBlank() } ?: c.hubName,
+                pollIntervalSec = dto.interval.takeIf { it in 15..3600 } ?: c.pollIntervalSec,
             )
+        }
+        // Back online after an outage (or the first connection of this session): retry heaters the
+        // cache gave up on and fill the gap at once.
+        if (reconnected || lastBackfillTs == 0L) {
+            if (reconnected) synchronized(backfillAttemptedEmpty) { backfillAttemptedEmpty.clear() }
+            requestBackfill()
         }
     }
 
@@ -367,22 +560,29 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
         return if (text.isEmpty()) "HTTP ${reply.status}" else "HTTP ${reply.status}: ${text.take(300)}"
     }
 
-    private fun get(base: String, path: String, token: String): String {
-        val reply = request(base, "GET", path, null, token)
+    private fun get(base: String, path: String, token: String, timeoutMs: Int = TIMEOUT_MS): String {
+        val reply = request(base, "GET", path, null, token, timeoutMs)
         if (reply.status !in 200..299) throw IOException(message(reply))
         return reply.body
     }
 
     /** Blocking call; always invoked on Dispatchers.IO with short timeouts. */
-    private fun request(base: String, method: String, path: String, payload: String?, token: String): Reply {
+    private fun request(
+        base: String,
+        method: String,
+        path: String,
+        payload: String?,
+        token: String,
+        timeoutMs: Int = TIMEOUT_MS,
+    ): Reply {
         if (base.isEmpty()) throw IOException("No remote hub address configured")
         var conn: HttpURLConnection? = null
         try {
             val c = URL(base + path).openConnection() as HttpURLConnection
             conn = c
             c.requestMethod = method
-            c.connectTimeout = TIMEOUT_MS
-            c.readTimeout = TIMEOUT_MS
+            c.connectTimeout = timeoutMs
+            c.readTimeout = timeoutMs
             c.instanceFollowRedirects = false
             c.setRequestProperty("Accept", "application/json")
             if (token.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $token")
@@ -414,10 +614,31 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
 
         private const val TIMEOUT_MS = 4_000
 
+        /** A history range can be a few thousand points; give the hub 8 s to send it. */
+        private const val HISTORY_TIMEOUT_MS = 8_000
+
         /** How often a running command is polled at GET /api/commands/<id>. */
         private const val COMMAND_POLL_MS = 700L
 
         /** Give up on a command after this long (the hub's own BLE work can take a minute). */
         private const val COMMAND_TIMEOUT_MS = 90_000L
+
+        /** Backfill every 10 minutes while the hub answers, retry every 30 s while it does not. */
+        private const val BACKFILL_EVERY_MS = 10 * 60_000L
+        private const val BACKFILL_RETRY_MS = 30_000L
+
+        /** Two backfill passes never run closer together than this. */
+        private const val BACKFILL_MIN_INTERVAL_MS = 60_000L
+
+        /** Oldest hole worth filling: gaps inside the last 48 h. */
+        private const val GAP_WINDOW_SEC = 48L * 3_600L
+
+        /** Consecutive cached points further apart than 30 min count as a hole. */
+        private const val GAP_SEC = 30L * 60L
+
+        /** The cache keeps 30 days; the hub caps a history answer below this too. */
+        private const val MAX_HISTORY_HOURS = 720
+
+        private const val DEFAULT_HUB_ID = "hub"
     }
 }

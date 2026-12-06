@@ -48,6 +48,7 @@ class HubRuntime(context: Context) {
     private val settings get() = app.settings
 
     private class Health(
+        var lastPollTs: Long? = null,
         var lastOkTs: Long? = null,
         var lastErrorTs: Long? = null,
         var lastError: String? = null,
@@ -152,6 +153,95 @@ class HubRuntime(context: Context) {
         }
     }
 
+    /** A poll cycle started for [h]: visible as lastPollTs in GET /api/hub. */
+    fun markPollStart(h: HeaterConfig) {
+        val e = health.computeIfAbsent(h.id) { Health() }
+        synchronized(e) { e.lastPollTs = System.currentTimeMillis() }
+    }
+
+    // ---- poll loop health ---------------------------------------------------------------------
+
+    /** Epoch ms of the last cycle the polling loop started; the watchdog compares it to 3 x interval. */
+    @Volatile
+    var loopAliveTs: Long = 0L
+        private set
+
+    @Volatile
+    private var lastCycleTs: Long? = null
+
+    @Volatile
+    private var nextCycleTs: Long? = null
+
+    @Volatile
+    private var lastCycleOk: Int = 0
+
+    @Volatile
+    private var lastCycleFailed: Int = 0
+
+    @Volatile
+    private var stalls: Int = 0
+
+    /** Called when a cycle starts, so a long cycle does not look like a stalled loop. */
+    fun markLoopAlive() {
+        loopAliveTs = System.currentTimeMillis()
+    }
+
+    /** Called when a cycle finished: records the counters and when the next one is due. */
+    fun markCycleDone(ok: Int, failed: Int, nextTs: Long) {
+        val now = System.currentTimeMillis()
+        loopAliveTs = now
+        lastCycleTs = now
+        nextCycleTs = nextTs
+        lastCycleOk = ok
+        lastCycleFailed = failed
+    }
+
+    /** The watchdog restarted the loop; counted in GET /api/hub so a flapping hub is visible. */
+    fun markStall() {
+        synchronized(this) { stalls++ }
+        loopAliveTs = System.currentTimeMillis()
+    }
+
+    /** How long a cycle may be silent before it counts as stalled: 3 x interval, at least 5 min. */
+    fun stallAfterMs(): Long = maxOf(3L * settings.pollSeconds * 1000L, 5 * 60_000L)
+
+    private fun pollDto(): PollDto = PollDto(
+        intervalSec = settings.pollSeconds,
+        lastCycleTs = lastCycleTs,
+        nextCycleTs = nextCycleTs,
+        lastCycleOk = lastCycleOk,
+        lastCycleFailed = lastCycleFailed,
+        loopAliveTs = loopAliveTs.takeIf { it > 0L },
+        stalls = stalls,
+    )
+
+    // ---- per-heater backoff -------------------------------------------------------------------
+
+    /**
+     * heater id -> earliest time it may be polled again after failures. Shared with the hub side so
+     * a successful remote command, a manual refresh or a network change can clear it at once.
+     */
+    private val nextTry = ConcurrentHashMap<String, Long>()
+
+    /** Earliest epoch ms [id] may be polled again; 0 = poll now. */
+    fun backoffUntil(id: String): Long = nextTry[id] ?: 0L
+
+    fun setBackoff(id: String, until: Long) {
+        if (until <= System.currentTimeMillis()) nextTry.remove(id) else nextTry[id] = until
+    }
+
+    /** A command reached this heater, so the failure backoff no longer applies to it. */
+    fun clearBackoff(id: String) {
+        nextTry.remove(id)
+    }
+
+    /** Every heater may be retried at once: network change, ownership change or a manual refresh. */
+    fun clearAllBackoff(reason: String) {
+        if (nextTry.isEmpty()) return
+        nextTry.clear()
+        HubLog.info(HubLog.HUB, "backoff cleared for all heaters: $reason")
+    }
+
     // ---- telemetry ---------------------------------------------------------------------------
 
     /** GET /api/hub for this phone. */
@@ -164,19 +254,22 @@ class HubRuntime(context: Context) {
         }.toMap()
         val heaters = app.heaters.list.value.map { h ->
             val st = health[h.id]
+            val latest = runCatching { app.db.readings().latest(h.id) }.getOrNull()
             HubHeaterDto(
                 label = h.label,
                 ownedByThisHub = isOwner(h.label),
+                lastPollTs = st?.lastPollTs,
                 lastOkTs = st?.lastOkTs,
                 lastErrorTs = st?.lastErrorTs,
                 lastError = st?.lastError ?: app.controller.status.value[h.id]?.lastError,
                 consecutiveFailures = st?.consecutiveFailures ?: 0,
                 okCount = st?.okCount ?: 0,
                 failCount = st?.failCount ?: 0,
+                ageSec = latest?.let { (now - it.ts) / 1000 },
                 rssi = rssi[h.label],
             )
         }
-        Telemetry.hubDto(ctx, heaters, tailscaleStatus())
+        Telemetry.hubDto(ctx, heaters, tailscaleStatus(), pollDto())
     }
 
     /** This hub plus every peer that answered. */
@@ -362,7 +455,12 @@ class HubRuntime(context: Context) {
         for ((key, owner) in owners) {
             if (!next.containsKey(key)) HubLog.warn(HubLog.HUB, "owner $key -> none (was ${owner.hubName})")
         }
+        val changed = owners.keys != next.keys ||
+            next.any { (key, owner) -> owners[key]?.hubId != owner.hubId }
         owners = next
+        // A heater that changed hands is retried at once on the new owner instead of waiting out a
+        // failure backoff that belonged to the old one.
+        if (changed) clearAllBackoff("ownership changed")
     }
 
     /** Strongest advertisement RSSI per heater label in the last 30 minutes, from this phone's scans. */

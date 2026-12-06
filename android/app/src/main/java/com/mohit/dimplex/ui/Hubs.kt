@@ -19,6 +19,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.mohit.dimplex.app
 import com.mohit.dimplex.hub.HubDto
+import com.mohit.dimplex.hub.PollDto
 
 /**
  * Hub status of every hub in the home (GET /api/hubs): battery, charging, Wi-Fi, Tailscale and
@@ -77,4 +78,21 @@ private fun HubLines(h: HubDto) {
         "$owned heaters · " + (if (failing > 0) "$failing failing" else "all ok"),
         style = MaterialTheme.typography.bodySmall,
     )
+    h.poll?.let { p ->
+        val overdue = p.nextCycleTs?.let { it < now - 3 * 60_000L } == true
+        Text(
+            pollText(p, now),
+            style = MaterialTheme.typography.bodySmall,
+            color = if (overdue || p.stalls > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}
+
+/** "Last poll 2m ago · next in 41 s · ok 3 / failed 0" — proof the hub's poll loop is alive. */
+private fun pollText(p: PollDto, now: Long): String {
+    val last = p.lastCycleTs?.let { "Last poll " + ageText(it, now) } ?: "Last poll: none yet"
+    val next = p.nextCycleTs?.let { " · next in ${((it - now) / 1000).coerceAtLeast(0)} s" }.orEmpty()
+    val counts = " · ok ${p.lastCycleOk} / failed ${p.lastCycleFailed}"
+    val stalls = if (p.stalls > 0) " · ${p.stalls} stall(s)" else ""
+    return last + next + counts + stalls
 }

@@ -139,7 +139,12 @@ object Telemetry {
     }.getOrDefault("?/0")
 
     /** Full GET /api/hub payload. [heaters] is the per-heater link health from [HubRuntime]. */
-    fun hubDto(ctx: Context, heaters: List<HubHeaterDto>, tailscale: TailscaleDto? = null): HubDto {
+    fun hubDto(
+        ctx: Context,
+        heaters: List<HubHeaterDto>,
+        tailscale: TailscaleDto? = null,
+        poll: PollDto? = null,
+    ): HubDto {
         val s = ctx.app.settings
         return HubDto(
             hubId = s.hubId,
@@ -153,6 +158,7 @@ object Telemetry {
             heaters = heaters,
             memory = memory(),
             tailscale = tailscale,
+            poll = poll,
             serverTime = System.currentTimeMillis() / 1000,
         )
     }

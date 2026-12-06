@@ -15,11 +15,14 @@ import com.mohit.dimplex.data.Settings
 import com.mohit.dimplex.hub.CommandTracker
 import com.mohit.dimplex.hub.HubLog
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class LinkStatus(
     val busy: Boolean = false, val lastError: String? = null, val failures: Int = 0, val model: String? = null,
@@ -60,7 +63,12 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
             val device = a.getRemoteDevice(h.address)
             setStatus(h.id) { it.copy(busy = true) }
             try {
-                if (!Pairing.ensureBonded(ctx, device, h.label, h.pin)) throw GattException("pairing failed")
+                // Bonding retries for up to its own budget; the timeout here is a last resort so a
+                // system pairing dialog left open can never block the Bluetooth lock forever.
+                val bonded = withTimeoutOrNull(PAIR_TIMEOUT_MS) {
+                    Pairing.ensureBonded(ctx, device, h.label, h.pin)
+                } ?: false
+                if (!bonded) throw GattException("pairing failed")
                 var last: Throwable? = null
                 // First connection attempt sometimes fails; retry with short backoff.
                 for (attempt in 0 until 3) {
@@ -252,11 +260,33 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
         }
     }
 
+    /**
+     * Poll one heater with a hard [timeoutMs] ceiling, so a heater that accepts the connection and
+     * then stops answering cannot stall the whole cycle. Returns null on success or the failure
+     * message; a timeout counts as a failure (backoff, hub status and log) like any other error.
+     * Cancelling the timeout unwinds [BleLock] through withLock, which releases the mutex.
+     */
+    suspend fun pollTimed(h: HeaterConfig, timeoutMs: Long = POLL_TIMEOUT_MS): String? =
+        try {
+            withTimeout(timeoutMs) { poll(h) }
+            null
+        } catch (e: TimeoutCancellationException) {
+            val msg = "poll timed out after ${timeoutMs / 1000}s"
+            setStatus(h.id) { it.copy(lastError = msg, failures = it.failures + 1, busy = false) }
+            HubLog.error(HubLog.BLE, msg, h.label)
+            ctx.app.hub.markFail(h, msg)
+            msg
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            e.message ?: e.javaClass.simpleName
+        }
+
     /** Poll all heaters sequentially; failures are recorded in [status] and skipped. */
     suspend fun pollAll(skip: (HeaterConfig) -> Boolean = { false }) {
         for (h in store.list.value) {
             if (skip(h)) continue
-            try { poll(h) } catch (e: CancellationException) { throw e } catch (e: Throwable) { Log.w(TAG, "${h.label} poll failed: ${e.message}") }
+            pollTimed(h)
         }
     }
 
@@ -278,5 +308,10 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
         const val TAG = "DimplexCtl"
         val DAYS = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
         const val ACTION_STATE = "com.mohit.dimplex.STATE"
+        /** Hard ceiling for one heater poll: 30 s of BLE work plus a pairing round. */
+        const val POLL_TIMEOUT_MS = 90_000L
+
+        /** Bonding gets less time than a whole poll, so a stuck pairing still ends in a failure. */
+        const val PAIR_TIMEOUT_MS = 75_000L
     }
 }

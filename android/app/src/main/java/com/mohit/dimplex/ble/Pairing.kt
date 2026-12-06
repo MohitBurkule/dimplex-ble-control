@@ -30,6 +30,9 @@ object Pairing {
     private const val VARIANT_PASSKEY_CONFIRMATION = 2
     private const val VARIANT_CONSENT = 3
 
+    /** How long one createBond attempt waits for ACTION_BOND_STATE_CHANGED. */
+    private const val PER_ATTEMPT_TIMEOUT_MS = 45_000L
+
     fun isBonded(d: BluetoothDevice) = d.bondState == BluetoothDevice.BOND_BONDED
 
     /**
@@ -45,7 +48,14 @@ object Pairing {
         d.createBond()
     }
 
-    suspend fun ensureBonded(ctx: Context, device: BluetoothDevice, label: String, pin: String, attempts: Int = 4): Boolean {
+    suspend fun ensureBonded(
+        ctx: Context,
+        device: BluetoothDevice,
+        label: String,
+        pin: String,
+        attempts: Int = 4,
+        totalBudgetMs: Long = 60_000,
+    ): Boolean {
         if (isBonded(device)) return true
         var done = CompletableDeferred<Boolean>()
         val receiver = object : BroadcastReceiver() {
@@ -84,12 +94,20 @@ object Pairing {
         }
         ContextCompat.registerReceiver(ctx, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
         return try {
-            // Heaters often refuse the first pairing attempt (seen on BlueZ too); retry.
+            // Heaters often refuse the first pairing attempt (seen on BlueZ too); retry while the
+            // total budget lasts, so a device that never answers ends in a failure, not a hang.
+            val deadline = System.currentTimeMillis() + totalBudgetMs
             for (attempt in 1..attempts) {
                 if (isBonded(device)) return true
+                val left = deadline - System.currentTimeMillis()
+                if (left < 5_000L) {
+                    Log.w(TAG, "$label: pairing budget of ${totalBudgetMs / 1000}s used up")
+                    break
+                }
                 val started = createBondLe(device)
                 Log.i(TAG, "$label: createBond attempt $attempt started=$started")
-                val ok = if (started) withTimeoutOrNull(45_000) { done.await() } ?: isBonded(device) else false
+                val wait = minOf(PER_ATTEMPT_TIMEOUT_MS, left)
+                val ok = if (started) withTimeoutOrNull(wait) { done.await() } ?: isBonded(device) else false
                 if (ok) return true
                 done = CompletableDeferred()
                 kotlinx.coroutines.delay(2000L * attempt)

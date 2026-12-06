@@ -104,14 +104,39 @@ data class TailscaleDto(
 data class HubHeaterDto(
     val label: String = "",
     val ownedByThisHub: Boolean = false,
+    /** Epoch ms of the last poll attempt (successful or not). */
+    val lastPollTs: Long? = null,
     val lastOkTs: Long? = null,
     val lastErrorTs: Long? = null,
     val lastError: String? = null,
     val consecutiveFailures: Int = 0,
     val okCount: Long = 0,
     val failCount: Long = 0,
+    /** Seconds since the newest stored reading of this heater; null = never polled. */
+    val ageSec: Long? = null,
     /** Strongest advertisement RSSI in the last 30 minutes; the ownership signal peers compare. */
     val rssi: Int? = null,
+)
+
+/**
+ * Health of the polling loop, so a remote phone (or the web page) can tell "hub idle" from "hub
+ * stuck": [loopAliveTs] is written after every cycle, [stalls] counts watchdog restarts.
+ */
+@Serializable
+data class PollDto(
+    val intervalSec: Int = 60,
+    /** Epoch ms when the last cycle finished; null = no cycle since the process started. */
+    val lastCycleTs: Long? = null,
+    /** Epoch ms when the next cycle is due. */
+    val nextCycleTs: Long? = null,
+    /** Heaters polled ok in the last cycle. */
+    val lastCycleOk: Int = 0,
+    /** Heaters that failed in the last cycle (a timeout counts as a failure). */
+    val lastCycleFailed: Int = 0,
+    /** Epoch ms of the last cycle start; the watchdog compares it against 3 x interval. */
+    val loopAliveTs: Long? = null,
+    /** How many times the watchdog restarted a stalled loop. */
+    val stalls: Int = 0,
 )
 
 @Serializable
@@ -132,6 +157,8 @@ data class HubDto(
     val memory: MemoryDto? = null,
     /** Tunnel state and recent outages; new in hub mode 0.2.x, so peers may omit it. */
     val tailscale: TailscaleDto? = null,
+    /** Polling loop health: interval, last/next cycle, stalls. */
+    val poll: PollDto? = null,
     val serverTime: Long = 0,
 )
 

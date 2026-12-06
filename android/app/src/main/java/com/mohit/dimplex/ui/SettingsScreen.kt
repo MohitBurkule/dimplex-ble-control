@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -191,6 +192,25 @@ fun SettingsScreen(nav: NavController) {
             Text("Each hub needs the same token and the full peer list. Only one hub connects to a heater at a time.",
                 style = MaterialTheme.typography.bodySmall)
 
+            // A hub polls continuously, so the useful choices are coarse; 60 s is the default.
+            Text("Poll every", style = MaterialTheme.typography.titleSmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(30 to "30 s", 60 to "1 min", 120 to "2 min", 300 to "5 min").forEach { (sec, label) ->
+                    FilterChip(
+                        selected = poll.toIntOrNull() == sec,
+                        onClick = {
+                            s.pollSeconds = sec
+                            poll = sec.toString()
+                            // The running service re-reads the interval on its next cycle.
+                            if (service) TrackerService.start(ctx, refresh = true)
+                        },
+                        label = { Text(label) },
+                    )
+                }
+            }
+            Text("Applies to hub polling and telemetry; a failing heater is retried after 30 s to 3 min.",
+                style = MaterialTheme.typography.bodySmall)
+
             if (hub) {
                 HubStatusCard(tele, s.hubId)
                 val urls = remember(hub, hubPort) { hubUrls(s.hubPort) }
@@ -252,6 +272,14 @@ private fun HubStatusCard(t: HubDto?, hubId: String) {
             (ts?.downCountLast24h?.takeIf { it > 0 }?.let { " · $it outage(s) in 24 h" } ?: "") +
             " · v${t.appVersion} · up ${t.uptimeSec / 60} min · RAM ${m?.freeMb ?: "?"}/${m?.totalMb ?: "?"} MB")
         add("Hub ${t.hubName} · ${t.hubId.take(8)}${if (t.hubId == hubId) " (this phone)" else ""} · bluetooth ${if (t.bluetooth?.enabled == true) "on" else "off"}")
+        t.poll?.let { p ->
+            val now = System.currentTimeMillis()
+            add("Poll every ${p.intervalSec}s" +
+                (p.lastCycleTs?.let { " · last cycle ${ageText(it, now)}" } ?: " · no cycle yet") +
+                (p.nextCycleTs?.let { " · next in ${((it - now) / 1000).coerceAtLeast(0)} s" } ?: "") +
+                " · ok ${p.lastCycleOk} / failed ${p.lastCycleFailed}" +
+                (if (p.stalls > 0) " · ${p.stalls} stall(s)" else ""))
+        }
         for (h in t.heaters) {
             add("${h.label}: ${if (h.ownedByThisHub) "owned" else "peer"}" +
                 " · ok ${h.okCount} / fail ${h.failCount}" +

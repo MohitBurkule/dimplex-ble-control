@@ -2,7 +2,9 @@ package com.mohit.dimplex.data
 
 import com.mohit.dimplex.hub.CommandDto
 import com.mohit.dimplex.hub.CommandTracker
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flow
 
 /**
  * One heater as the shared UI cards need it. Exactly the shape both the local BLE store and a
@@ -40,6 +42,19 @@ data class HistoryPoint(
     val rssi: Double? = null,
 )
 
+/**
+ * History for one range as the charts get it. [cachedOnly] means the hub could not be reached and
+ * these points come from the phone's own cache; [cachedCount] and [syncedTs] drive the
+ * "History: N points, synced HH:MM" line of the detail screen.
+ */
+data class HistoryResult(
+    val points: List<HistoryPoint> = emptyList(),
+    val cachedOnly: Boolean = false,
+    val cachedCount: Int = 0,
+    /** Epoch ms of the last successful hub sync for this heater; null = never. */
+    val syncedTs: Long? = null,
+)
+
 /** Reachability of the hub behind the data. Local mode is always online. */
 data class ConnectionState(
     val online: Boolean = true,
@@ -52,6 +67,8 @@ data class ConnectionState(
     val offlineSince: Long? = null,
     /** Epoch ms of the last recovery (offline -> online), for the "Reconnected to …" banner. */
     val reconnectedAt: Long? = null,
+    /** The hub's own poll interval in seconds; readings older than 3x this are shown as stale. */
+    val pollIntervalSec: Int = 60,
 )
 
 /** The steps a heater command goes through, in the order the progress strip shows them. */
@@ -129,6 +146,15 @@ interface HeaterSource {
     fun stop()
     suspend fun pollAll()
     suspend fun history(key: String, hours: Int): List<HistoryPoint>
+
+    /**
+     * Progressive history for the charts: emit the locally cached points at once, then the merged
+     * result after a hub round trip. Remote mode overrides this with the filled cache; the local
+     * source has nothing to add, so one emission is enough.
+     */
+    fun historyFlow(key: String, hours: Int): Flow<HistoryResult> = flow {
+        emit(HistoryResult(points = history(key, hours)))
+    }
     suspend fun setTemp(key: String, temp: Int)
     suspend fun setMode(key: String, mode: String)
     suspend fun refresh(key: String)

@@ -423,6 +423,8 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         val peer = owner.takeIf { it.url != null }
         if (peer == null && local == null) return text(404, "unknown heater $label")
         val name = local?.label ?: label
+        // A remote "refresh" is the user asking for fresh values now: drop the failure backoff.
+        if (what == "refresh") app.hub.clearAllBackoff("refresh requested by $remote")
         val id = CommandTracker.create(name, action, peer?.hubName)
         HubLog.info(HubLog.COMMAND, "$remote $what $name: ${if (peer != null) "forwarding to ${peer.hubName}" else "local"} ($id)", name)
         if (peer != null) startForward(id, name, what, raw, peer)
@@ -452,6 +454,8 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
                     else -> app.controller.poll(h, onStage)
                 }
                 val rssi = runCatching { app.db.rssi().latestRssi(h.id) }.getOrNull()
+                // The link works, so this heater should be polled again on the next cycle.
+                app.hub.clearBackoff(h.id)
                 CommandTracker.done(id, readingDto(reading, rssi))
             } catch (e: CancellationException) {
                 throw e
@@ -600,6 +604,11 @@ const TK=new URLSearchParams(location.search).get('token');
 const A=u=>TK?u+(u.includes('?')?'&':'?')+'token='+encodeURIComponent(TK):u;
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const ago=s=>s<90?Math.round(s)+'s':s<5400?Math.round(s/60)+' min':Math.round(s/3600)+' h';
+const pollLine=p=>{if(!p)return 'no poll data yet';
+const age=p.lastCycleTs?Math.max(0,Math.round((Date.now()-p.lastCycleTs)/1000)):null;
+const next=p.nextCycleTs?Math.max(0,Math.round((p.nextCycleTs-Date.now())/1000)):null;
+return (age==null?'never polled':'Last poll '+ago(age)+' ago')+(next!=null?' · next in '+next+' s':'')+
+' · ok '+p.lastCycleOk+' / failed '+p.lastCycleFailed+(p.stalls?' · <span class=err>'+p.stalls+' stall(s)</span>':'')};
 const cmds={};
 function stageText(c){const raw=c.stage||'received';const own=raw.indexOf('owner: ')===0;const k=own?raw.slice(7):raw;const p=own?'owner: ':'';
 if(k==='failed'||c.failed)return '<span class=err>Failed: '+esc(c.error||'unknown')+'</span>';
@@ -644,11 +653,12 @@ document.getElementById('u').textContent='hub '+s.hub+' · polled every '+s.inte
 async function loadHubs(){
 try{const d=await (await fetch(A('/api/hubs'))).json();
 document.getElementById('hubs').innerHTML=(d.hubs||[]).map(h=>{const b=h.battery||{},w=h.wifi||{},n=h.network||{},m=h.memory||{};
-const hs=(h.heaters||[]).map(x=>`<div class=m>${'$'}{esc(x.label)}: ${'$'}{x.ownedByThisHub?'<b>owns</b>':'peer'} · ok ${'$'}{x.okCount} / fail ${'$'}{x.failCount}${'$'}{x.rssi!=null?' · '+x.rssi+' dBm':''}${'$'}{x.consecutiveFailures>0?' · '+x.consecutiveFailures+' failing':''}${'$'}{x.lastError?' · <span class=err>'+esc(x.lastError)+'</span>':''}</div>`).join('');
+const hs=(h.heaters||[]).map(x=>`<div class=m>${'$'}{esc(x.label)}: ${'$'}{x.ownedByThisHub?'<b>owns</b>':'peer'} · ok ${'$'}{x.okCount} / fail ${'$'}{x.failCount}${'$'}{x.ageSec!=null?' · polled '+ago(x.ageSec)+' ago':''}${'$'}{x.rssi!=null?' · '+x.rssi+' dBm':''}${'$'}{x.consecutiveFailures>0?' · '+x.consecutiveFailures+' failing':''}${'$'}{x.lastError?' · <span class=err>'+esc(x.lastError)+'</span>':''}</div>`).join('');
 return `<div class=c><h2>Hub status · ${'$'}{esc(h.hubName)}</h2>
 <div class=m>Battery ${'$'}{b.percent!=null?b.percent+'%':'?'}${'$'}{b.charging?' (charging)':''}${'$'}{b.plugged&&b.plugged!=='none'?' · '+b.plugged:''}${'$'}{b.tempC!=null?' · '+b.tempC.toFixed(1)+'°C':''}${'$'}{b.health?' · '+b.health:''}</div>
 <div class=m>Wi-Fi ${'$'}{w.connected?'connected':'down'}${'$'}{w.ssid?' · '+esc(w.ssid):''}${'$'}{w.rssiDbm!=null?' · '+w.rssiDbm+' dBm':''}${'$'}{w.linkMbps!=null?' · '+w.linkMbps+' Mbit/s':''}${'$'}{w.ip?' · '+w.ip:''}</div>
 <div class=m>Tailscale ${'$'}{n.tailscaleUp?'up '+(n.tailscaleIp||''):'down'} · v${'$'}{esc(h.appVersion)} · up ${'$'}{ago(h.uptimeSec)} · RAM ${'$'}{m.freeMb}/${'$'}{m.totalMb} MB</div>
+<div class=m>${'$'}{pollLine(h.poll)}</div>
 ${'$'}{hs}</div>`}).join('')}
 catch(e){document.getElementById('hubs').innerHTML='<div class=c><span class=err>hub status unavailable</span></div>'}}
 async function loadLogs(){const c=document.getElementById('cat').value;

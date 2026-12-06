@@ -39,12 +39,13 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.mohit.dimplex.DimplexApp
 import com.mohit.dimplex.app
-import com.mohit.dimplex.data.HistoryPoint
+import com.mohit.dimplex.data.HistoryResult
 import com.mohit.dimplex.hub.EventDto
 import com.mohit.dimplex.hub.HubLog
 import com.mohit.dimplex.hub.eventDto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.text.SimpleDateFormat
@@ -77,8 +78,10 @@ fun DetailScreen(nav: NavController, id: String) {
     val ranges = listOf("6h" to 6, "24h" to 24, "7d" to 168, "30d" to 720)
     var hours by remember { mutableIntStateOf(24) }
     val now = rememberNow(30_000)
-    var points by remember(key, hours) { mutableStateOf<List<HistoryPoint>>(emptyList()) }
-    var historyError by remember { mutableStateOf<String?>(null) }
+    // Remote mode emits twice: the phone's cached points, then the hub-merged ones.
+    var history by remember(key, hours) { mutableStateOf(HistoryResult()) }
+    var historyError by remember(key, hours) { mutableStateOf<String?>(null) }
+    val points = history.points
     val scope = rememberCoroutineScope()
     // The last command, so the Retry button on a failed one runs the same thing again.
     var lastCommand by remember(key) { mutableStateOf<suspend () -> Unit>({}) }
@@ -86,8 +89,10 @@ fun DetailScreen(nav: NavController, id: String) {
     // Reload when the range changes, every minute, and as soon as the hub is reachable again.
     LaunchedEffect(key, hours, now / 60_000, conn.online) {
         try {
-            points = source.history(key, hours)
-            historyError = null
+            source.historyFlow(key, hours).collect { result ->
+                history = result
+                historyError = null
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -113,6 +118,21 @@ fun DetailScreen(nav: NavController, id: String) {
         Column(Modifier.fillMaxSize().padding(pad).padding(12.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ranges.forEach { (n, v) -> FilterChip(selected = hours == v, onClick = { hours = v }, label = { Text(n) }) }
+            }
+            if (remote) {
+                val clock = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+                Text(
+                    "History: ${history.cachedCount} points, synced " +
+                        (history.syncedTs?.let { clock.format(Date(it)) } ?: "never"),
+                    style = MaterialTheme.typography.labelSmall,
+                )
+                if (history.cachedOnly) {
+                    Text(
+                        "Cached — hub offline",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
             }
             historyError?.let { Text("History unavailable: $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
             // A remote hub can legitimately have almost nothing stored for this range: say so instead
@@ -142,11 +162,15 @@ fun DetailScreen(nav: NavController, id: String) {
             }
 
             if (view != null) {
+                // Same rule as the dashboard: older than 3 poll intervals means the hub stopped
+                // refreshing this heater, whatever the hub still reports.
+                val stale = view.stale || (view.ts > 0 && now - view.ts > 3L * 60_000L * conn.pollIntervalSec.coerceAtLeast(1))
                 Text(
                     (if (view.mode == "off") "Off" else "Target ${view.setpoint ?: "?"} °C · ${view.mode}") +
                         (view.watts?.let { if (it > 0) " · ~$it W" else "" } ?: "") +
                         (if (view.heating == true) " · heating" else "") +
-                        (if (view.stale) " · stale" else "") +
+                        (if (view.ts > 0) " · updated " + ageText(view.ts, now) else "") +
+                        (if (stale) " · stale" else "") +
                         (view.owner?.let { " · hub $it" } ?: ""),
                     style = MaterialTheme.typography.bodyLarge,
                 )

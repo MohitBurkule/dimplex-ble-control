@@ -38,8 +38,7 @@ import kotlin.math.min
 class TrackerService : LifecycleService() {
     private lateinit var scanner: RssiScanner
     private var pollJob: Job? = null
-    /** heaterId -> earliest time we try it again after failures (exponential backoff). */
-    private val nextTry = HashMap<String, Long>()
+    private var watchdogJob: Job? = null
     private var hub: HubServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -82,7 +81,7 @@ class TrackerService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
-            ACTION_REFRESH -> if (!remoteMode) { nextTry.clear(); startPolling() }
+            ACTION_REFRESH -> if (!remoteMode) { app.hub.clearAllBackoff("manual refresh"); startPolling() }
             ACTION_HUB -> syncHub()
         }
         return START_STICKY
@@ -97,19 +96,89 @@ class TrackerService : LifecycleService() {
                     delay(30_000L)
                     continue
                 }
-                val now = System.currentTimeMillis()
-                // A heater accepts one connection: only the owning hub may poll it.
-                app.controller.pollAll(skip = { (nextTry[it.id] ?: 0) > now || (hub != null && !app.hub.isOwner(it.label)) })
-                val st = app.controller.status.value
+                app.hub.markLoopAlive()
+                val started = System.currentTimeMillis()
+                val hubMode = app.settings.hubEnabled
+                var polled = 0
+                var ok = 0
+                var skippedBackoff = 0
+                var skippedOwner = 0
+                val failedLabels = mutableListOf<Pair<String, String>>()
                 for (h in app.heaters.list.value) {
-                    val f = st[h.id]?.failures ?: 0
-                    if (f == 0) nextTry.remove(h.id)
-                    else nextTry[h.id] = System.currentTimeMillis() + min(30 * 60_000L, 30_000L shl min(f - 1, 6))
+                    val now = System.currentTimeMillis()
+                    // A heater that failed recently is retried soon: 3 min at most in hub mode.
+                    if (app.hub.backoffUntil(h.id) > now) { skippedBackoff++; continue }
+                    // A heater accepts one connection: only the owning hub may poll it.
+                    if (hubMode && !app.hub.isOwner(h.label)) { skippedOwner++; continue }
+                    polled++
+                    app.hub.markPollStart(h)
+                    val error = app.controller.pollTimed(h)
+                    if (error == null) {
+                        ok++
+                        app.hub.clearBackoff(h.id)
+                    } else {
+                        failedLabels += h.label to error
+                        val f = app.controller.status.value[h.id]?.failures ?: 1
+                        app.hub.setBackoff(h.id, System.currentTimeMillis() + backoffMs(f, hubMode))
+                    }
                 }
-                val errs = st.values.count { it.lastError != null }
-                update("${app.heaters.list.value.size} heaters · last poll ${java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(System.currentTimeMillis())}" +
-                    if (errs > 0) " · $errs failing" else "")
-                delay(app.settings.pollSeconds * 1000L)
+                val failed = failedLabels.size
+                val took = (System.currentTimeMillis() - started) / 1000
+                HubLog.info(
+                    HubLog.HUB,
+                    "poll cycle: $polled polled, $ok ok, $failed failed, " +
+                        "${skippedBackoff + skippedOwner} skipped (backoff $skippedBackoff, " +
+                        "not owner $skippedOwner) in $took s",
+                )
+                for ((label, error) in failedLabels) HubLog.warn(HubLog.HUB, "poll failed: $error", label)
+                val intervalMs = app.settings.pollSeconds * 1000L
+                app.hub.markCycleDone(ok, failed, System.currentTimeMillis() + intervalMs)
+                val errs = app.controller.status.value.values.count { it.lastError != null }
+                update(
+                    "${app.heaters.list.value.size} heaters · last poll " +
+                        java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(System.currentTimeMillis()) +
+                        if (errs > 0) " · $errs failing" else "",
+                )
+                delay(intervalMs)
+            }
+        }
+    }
+
+    /**
+     * Backoff after [failures] consecutive failures: 30 s, 1 min, 2 min, then 3 min at most in hub
+     * mode (a heater that was briefly out of reach must be refreshed again soon); 30 min otherwise.
+     */
+    private fun backoffMs(failures: Int, hubMode: Boolean): Long {
+        if (failures <= 0) return 0L
+        if (hubMode) return HUB_BACKOFF_MS[min(failures - 1, HUB_BACKOFF_MS.size - 1)]
+        return min(30 * 60_000L, 30_000L shl min(failures - 1, 6))
+    }
+
+    /**
+     * Restarts the polling loop when it stopped completing cycles: the stuck job is cancelled, which
+     * unwinds its BleLock.withLock and releases the mutex, then a fresh loop starts. The mutex is
+     * never force-unlocked, so a late BLE callback cannot race a second connection.
+     */
+    private fun restartPolling(reason: String) {
+        app.hub.markStall()
+        HubLog.error(HubLog.HUB, "poll loop stalled, restarting ($reason)")
+        pollJob?.cancel()
+        pollJob = null
+        startPolling()
+    }
+
+    /** Hub mode only: every 60 s, restart the polling loop when it stopped completing cycles. */
+    private fun startPollWatchdog() {
+        if (watchdogJob?.isActive == true) return
+        watchdogJob = lifecycleScope.launch {
+            while (true) {
+                delay(60_000L)
+                if (remoteMode || !app.settings.hubEnabled) continue
+                val alive = app.hub.loopAliveTs
+                val age = if (alive <= 0L) 0L else System.currentTimeMillis() - alive
+                val limit = app.hub.stallAfterMs()
+                if (alive <= 0L) app.hub.markLoopAlive()
+                else if (age > limit) restartPolling("no cycle for ${age / 1000}s, limit ${limit / 1000}s")
             }
         }
     }
@@ -124,6 +193,7 @@ class TrackerService : LifecycleService() {
             app.hub.start(lifecycleScope)
             hub = HubServer(this, s.hubPort, s.hubToken).also { it.start(lifecycleScope) }
             startTailscaleWatch()
+            startPollWatchdog()
             if (!hubWasOn) HubLog.info(HubLog.HUB, "hub mode on: ${s.hubName} (${s.hubId}) port ${s.hubPort}")
             hubWasOn = true
         } else if (hubWasOn) {
@@ -136,6 +206,8 @@ class TrackerService : LifecycleService() {
     private fun stopHub() {
         tailscaleJob?.cancel()
         tailscaleJob = null
+        watchdogJob?.cancel()
+        watchdogJob = null
         rebindJob?.cancel()
         rebindJob = null
         hub?.stop()
@@ -201,7 +273,11 @@ class TrackerService : LifecycleService() {
         if (netCallback != null) return
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = interfacesChanged()
+            override fun onAvailable(network: Network) {
+                // Back online: give every heater a fresh chance instead of waiting out a backoff.
+                app.hub.clearAllBackoff("network available")
+                interfacesChanged()
+            }
             override fun onLost(network: Network) = interfacesChanged()
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = interfacesChanged()
         }
@@ -274,6 +350,9 @@ class TrackerService : LifecycleService() {
         const val TAILSCALE_PACKAGE = "com.tailscale.ipn"
         const val ACTION_REFRESH = "com.mohit.dimplex.service.REFRESH"
         const val ACTION_HUB = "com.mohit.dimplex.service.HUB"
+
+        /** Failure backoff in hub mode: 30 s, 1 min, 2 min, then 3 min at most. */
+        private val HUB_BACKOFF_MS = longArrayOf(30_000L, 60_000L, 120_000L, 180_000L)
 
         fun createChannel(ctx: Context) {
             ctx.getSystemService(NotificationManager::class.java)
