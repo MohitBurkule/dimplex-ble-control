@@ -198,8 +198,8 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
     suspend fun logs(category: String?, limit: Int = 300, heater: String? = null): List<EventDto> = withContext(Dispatchers.IO) {
         val path = buildString {
             append("/api/logs?limit=").append(limit)
-            if (!category.isNullOrBlank()) append("&category=").append(URLEncoder.encode(category, "UTF-8"))
-            if (!heater.isNullOrBlank()) append("&heater=").append(URLEncoder.encode(heater, "UTF-8"))
+            if (!category.isNullOrBlank()) append("&category=").append(URLEncoder.encode(category, "UTF-8").replace("+", "%20"))
+            if (!heater.isNullOrBlank()) append("&heater=").append(URLEncoder.encode(heater, "UTF-8").replace("+", "%20"))
         }
         val body = get(settings.remoteBaseUrl(), path, settings.remoteToken)
         peerJson.decodeFromString(ListSerializer(EventDto.serializer()), body)
@@ -222,7 +222,7 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
     override suspend fun pollAll() = refreshStatus()
 
     override suspend fun history(key: String, hours: Int): List<HistoryPoint> = withContext(Dispatchers.IO) {
-        val path = "/api/history?heater=" + URLEncoder.encode(key, "UTF-8") + "&hours=" + hours
+        val path = "/api/history?heater=" + URLEncoder.encode(key, "UTF-8").replace("+", "%20") + "&hours=" + hours
         peerJson.decodeFromString(ListSerializer(HistoryDto.serializer()), get(settings.remoteBaseUrl(), path, settings.remoteToken))
             .map { HistoryPoint(ts = it.ts * 1000L, room = it.room, target = it.target, heating = it.heating, rssi = it.rssi?.toDouble()) }
     }
@@ -246,7 +246,7 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
      */
     private suspend fun command(key: String, what: String, body: String) = withContext(Dispatchers.IO) {
         val base = settings.remoteBaseUrl()
-        val path = "/api/heater/" + URLEncoder.encode(key, "UTF-8") + "/" + what
+        val path = "/api/heater/" + URLEncoder.encode(key, "UTF-8").replace("+", "%20") + "/" + what
         val reply = request(base, "POST", path, body, settings.remoteToken)
         if (reply.status !in 200..299) throw IOException(message(reply))
         val dto = runCatching { peerJson.decodeFromString(CommandDto.serializer(), reply.body) }.getOrNull()

@@ -218,7 +218,7 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
 
     /** Percent-decode a URL component; '+' is kept as-is because heater labels may contain it. */
     private fun decode(s: String): String =
-        runCatching { URLDecoder.decode(s.replace("+", "%2B"), "UTF-8") }.getOrDefault(s)
+        runCatching { URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)  // "+" means space, as URLEncoder writes it
 
     private suspend fun routeNow(r: Request, remote: String): Response {
         if (r.path.startsWith("/api/") && !authorized(r)) return text(401, "unauthorized")
