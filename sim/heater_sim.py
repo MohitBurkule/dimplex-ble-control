@@ -29,135 +29,20 @@ Real-hardware quirks reproduced (disable with --no-quirks):
 - Element selector 0 (and 3) read 000000; only 1 and 2 report heating.
 - Clock starts 1-4 h slow; heater picks Eco/Manual from the setpoint; Timer target 0 between slots.
 """
-import argparse, asyncio, datetime as dt, random, time
+import argparse, asyncio, time
 
 from dbus_fast import BusType, Variant
 from dbus_fast.aio import MessageBus
 from dbus_fast.service import PropertyAccess, ServiceInterface, dbus_property, method
 
+# The model (protocol state machine, layout, UUID helpers) lives in heater_model.py so the
+# harness radio can serve the same bytes without dbus. Local runs put sim/ on sys.path.
+from heater_model import LAYOUT, READ_ONLY, Heater, cu, svc_uuid
+
 BLUEZ = "org.bluez"
 ADAPTER = "/org/bluez/hci0"
 APP = "/com/mohit/dimplexsim"
 SECURE = ["encrypt-authenticated-read", "encrypt-authenticated-write"]
-
-
-def cu(x):
-    return f"0000{x:04x}-0000-1000-8000-00805f9b34fb"
-
-
-def svc_uuid(n):
-    return f"00000000-000{n}-1000-8000-00805f9b34fb"
-
-
-class Heater:
-    """Pure state machine; no Bluetooth here so it can be unit-tested."""
-
-    def __init__(self, model="PLX200E;C;", watts=2000, room=18.0, ambient=10.0):
-        self.model, self.watts, self.room, self.ambient = model, watts, room, ambient
-        self.mode, self.sub, self.setpoint = 3, 0, 18
-        self.clock_offset = random.randint(-4 * 3600, -3600)  # real heaters' clocks drift badly
-        self.preemptive, self.open_window = 0, bytearray(b"\x01" + b"\x00" * 8)
-        default = [6, 30, 9, 30, 21, 0, 11, 0, 13, 0, 21, 0, 15, 0, 17, 0, 21, 0, 18, 0, 22, 0, 21, 0]
-        self.schedule = {d: list(default) for d in range(7)}
-        self.sched_sel, self.trac_sel, self.temp_sel, self.ver_sel = 0, 0, 0, 0
-        self.elements_on = False
-
-    # ---- time / target ----
-    def now(self):
-        return dt.datetime.now() + dt.timedelta(seconds=self.clock_offset)
-
-    def slot_temp(self):
-        n = self.now(); m = n.hour * 60 + n.minute
-        s = self.schedule[n.weekday()]
-        for i in range(4):
-            sh, sm, eh, em, t, _ = s[i * 6:i * 6 + 6]
-            if sh * 60 + sm <= m < eh * 60 + em:
-                return t
-        return 0
-
-    def target(self):
-        if self.mode == 1:
-            return self.slot_temp()
-        if self.mode == 4:
-            return 7
-        return self.setpoint
-
-    def tick(self, dt_s):
-        self.elements_on = self.room < self.target() - 0.2
-        heat = 0.004 * self.watts / 1000 if self.elements_on else 0.0   # °C/s at full power
-        self.room += dt_s * (heat - (self.room - self.ambient) * 0.0004)
-
-    # ---- GATT reads ----
-    def read(self, x):
-        if x == 0x1001:
-            m = self.mode
-            if m in (2, 3):
-                m = 3 if self.setpoint <= 19 else 2
-            return [m, self.sub if m == 1 else 0, 0, 0, 0, 0]
-        if x in (0x1023, 0x1003):
-            return [self.target(), 0]
-        if x == 0x1006: return [7, 0, 30, 0]
-        if x == 0x1002:
-            return [0, 3, self.sched_sel] + self.schedule[self.sched_sel] + [0, 0, 0, 0]
-        if x == 0x0002:
-            self.elements_on = self.room < self.target() - 0.2  # thermostat reacts immediately
-            n = self.trac_sel
-            on = n in (1, 2) and self.elements_on
-            return [n, 1 if on else 0, 100 if on else 0] if n in (1, 2) else [n, 0, 0]
-        if x == 0x0008:
-            r = round(self.room, 1)
-            return [self.temp_sel, int(r), int(round((r - int(r)) * 10))] if self.temp_sel == 1 else [self.temp_sel, 0, 0]
-        if x == 0x0006:
-            n = self.now(); return [20, n.year % 100, n.month, n.day, n.hour, n.minute, 1]
-        if x == 0x000a: return [self.watts & 0xff, self.watts >> 8, 0x98, 0x08, 0, 0, 0, 0]
-        if x == 0x1008: return [self.preemptive]
-        if x == 0x1007: return list(self.open_window)
-        if x == 0x1011: return [0]
-        if x == 0x2005: return list(self.model.encode().ljust(32, b"\0"))
-        if x == 0x2004: return list(b"<Dimplex>")
-        if x == 0x2001: return [self.ver_sel, 1, 18]
-        return [0]
-
-    # ---- GATT writes ----
-    def write(self, x, v):
-        v = list(v)
-        if x == 0x1001 and v and v[0] in (1, 2, 3, 4):
-            self.mode, self.sub = v[0], v[1] if len(v) > 1 else 0
-            if v[0] == 2: self.setpoint = 21   # presets, as on the real heater
-            if v[0] == 3: self.setpoint = 18
-        elif x == 0x1023 and v and self.mode in (2, 3) and 7 <= v[0] <= 30:
-            self.setpoint = v[0]
-        elif x == 0x1002 and len(v) >= 3:
-            day = v[2] % 7
-            if v[0] == 0:
-                self.sched_sel = day
-            elif v[0] == 1 and len(v) >= 27:
-                slots = v[3:27]
-                if all(any(slots[i * 6:i * 6 + 5]) for i in range(4)):  # empty slots are rejected
-                    self.schedule[day] = slots
-        elif x == 0x0002 and v: self.trac_sel = v[0]
-        elif x == 0x0008 and v: self.temp_sel = v[0]
-        elif x == 0x2001 and v: self.ver_sel = v[0]
-        elif x == 0x0006 and len(v) >= 6:
-            try:
-                want = dt.datetime(2000 + v[1], v[2], v[3], v[4], v[5])
-                self.clock_offset = (want - dt.datetime.now().replace(second=0, microsecond=0)).total_seconds()
-            except ValueError:
-                pass
-        elif x == 0x1008 and v: self.preemptive = v[0]
-        elif x == 0x1007 and v: self.open_window[: len(v)] = bytes(v[:9])
-
-
-# Real layout: service index -> characteristic ids (so the app sees the same shape as hardware)
-LAYOUT = {
-    0: [0x0006, 0x1001, 0x1002, 0x1003, 0x1005, 0x1006, 0x1007, 0x1008, 0x100d, 0x1011, 0x1016,
-        0x1017, 0x1023, 0x1027, 0x1028, 0x102a],
-    1: [0x0001, 0x0002, 0x0007, 0x0008, 0x100e, 0x1010, 0x1020],
-    2: [0x0005, 0x100a, 0x100b, 0x100c, 0x100f, 0x1019],
-    3: [0x000a, 0x000b, 0x000c, 0x1022, 0x1029, 0x1050, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005,
-        0x2009, 0x200a, 0x200b, 0x200c, 0x200d],
-}
-READ_ONLY = {0x1011, 0x2002, 0x2004, 0x2005, 0x2009, 0x200a, 0x200b, 0x200c, 0x200d, 0x1029, 0x1050, 0x0007}
 
 
 class Service(ServiceInterface):

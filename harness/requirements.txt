@@ -1,0 +1,3 @@
+aiohttp>=3.9
+pytest>=8
+dbus-fast>=2.0   # only needed by sim/heater_sim.py (BlueZ), not by the harness itself
