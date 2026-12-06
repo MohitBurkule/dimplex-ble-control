@@ -1,6 +1,9 @@
 package com.mohit.dimplex
 
 import android.app.Application
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import com.mohit.dimplex.ble.HeaterController
 import com.mohit.dimplex.data.AppDb
 import com.mohit.dimplex.data.HeaterSource
@@ -12,6 +15,9 @@ import com.mohit.dimplex.hub.HubLog
 import com.mohit.dimplex.hub.HubRuntime
 
 class DimplexApp : Application() {
+    /** Outlives screens: commands started from a card must not die when Compose rebuilds it. */
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     lateinit var db: AppDb
         private set
     lateinit var heaters: HeaterStore
@@ -44,15 +50,19 @@ class DimplexApp : Application() {
         HubLog.install(db) { settings.hubId }
         hub = HubRuntime(this)
         local = LocalHeaterSource(this)
-        remote = RemoteRepository(settings)
+        remote = RemoteRepository(this, settings)
     }
 
-    /** Poll whichever mode is active now and silence the other one (the app is visible). */
+    /**
+     * Poll whichever mode is active now and silence the other one (the app is visible). Coming back to
+     * the foreground also refreshes the remote hub immediately instead of waiting out the interval.
+     */
     fun startSource() {
         val active = source
         if (active !== local) local.stop()
         if (active !== remote) remote.stop()
         active.start()
+        if (active === remote) remote.kick()
     }
 
     /** The app went to the background: no polling from either source. */

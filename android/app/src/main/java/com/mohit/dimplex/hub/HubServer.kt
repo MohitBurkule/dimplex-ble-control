@@ -9,6 +9,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -28,7 +31,9 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Minimal HTTP/1.1 server for "hub mode": the spare phone owns the BLE links and serves the same page
@@ -48,39 +53,81 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
     private var socket: ServerSocket? = null
     private var job: Job? = null
 
+    /** True between a deliberate rebind()/stop() and the next bind, to keep the log quiet. */
+    @Volatile
+    private var closing = false
+
     /** Where accepted commands run in the background (the same scope the server itself runs in). */
     private var jobScope: CoroutineScope? = null
 
+    /** (label, hours, hub filter) -> encoded body, so the remote app's chart refreshes are cheap. */
+    private val historyCache = ConcurrentHashMap<String, Pair<Long, String>>()
+
     fun start(scope: CoroutineScope) {
-        // A failed bind finishes the job, so "isActive" (not "non-null") decides whether we are running.
+        // The job only ends when stop() cancels it, so "isActive" (not "non-null") decides whether we
+        // are running; a dead bind is retried inside the loop and by ensureRunning().
         if (job?.isActive == true) return
         jobScope = scope
         job = scope.launch(Dispatchers.IO) {
-            val ss = try {
-                ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress("0.0.0.0", port)) }
-            } catch (e: Exception) {
-                Log.e(TAG, "cannot bind port $port: ${e.message}")
-                HubLog.error(HubLog.HUB, "cannot bind port $port: ${e.message}")
-                return@launch
-            }
-            socket = ss
-            Log.i(TAG, "hub listening on 0.0.0.0:$port")
-            HubLog.info(HubLog.HUB, "http server listening on 0.0.0.0:$port")
-            try {
-                while (isActive) {
-                    val client = try { ss.accept() } catch (e: Exception) { break }
-                    launch { serve(client) }
+            while (isActive) {
+                val ss = bindOrNull()
+                if (ss == null) {
+                    delay(REBIND_DELAY_MS)
+                    continue
                 }
-            } finally {
-                runCatching { ss.close() }
-                socket = null
+                socket = ss
+                closing = false
+                Log.i(TAG, "hub listening on 0.0.0.0:$port")
+                HubLog.info(HubLog.HUB, "http server listening on 0.0.0.0:$port")
+                try {
+                    while (isActive) {
+                        val client = (try {
+                            ss.accept()
+                        } catch (e: Exception) {
+                            // A close we asked for (rebind / stop) is not an error worth a warning.
+                            if (isActive && !closing) {
+                                Log.w(TAG, "accept failed: ${e.message}")
+                                HubLog.warn(HubLog.HUB, "accept failed: ${e.message}; re-binding in ${REBIND_DELAY_MS / 1000}s")
+                            }
+                            null
+                        }) ?: break
+                        launch { serve(client) }
+                    }
+                } finally {
+                    runCatching { ss.close() }
+                    if (socket === ss) socket = null
+                }
+                if (isActive) delay(REBIND_DELAY_MS)
             }
         }
+    }
+
+    /**
+     * Re-bind the listening socket: closing it makes the accept loop bind 0.0.0.0 again, which is what
+     * a hub needs after Wi-Fi or the Tailscale tunnel came back (new interfaces, same port).
+     */
+    fun rebind() {
+        closing = true
+        runCatching { socket?.close() }
+    }
+
+    /** Restart the whole server when its accept loop died (crash, port taken by someone else, ...). */
+    fun ensureRunning(scope: CoroutineScope) {
+        if (job?.isActive != true) start(scope)
+    }
+
+    private fun bindOrNull(): ServerSocket? = try {
+        ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress("0.0.0.0", port)) }
+    } catch (e: Exception) {
+        Log.e(TAG, "cannot bind port $port: ${e.message}")
+        HubLog.error(HubLog.HUB, "cannot bind port $port: ${e.message}")
+        null
     }
 
     fun stop() {
         job?.cancel()
         job = null
+        closing = true
         runCatching { socket?.close() }
         socket = null
     }
@@ -204,15 +251,69 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
     private suspend fun statusJson(proxyOk: Boolean = true): String =
         json.encodeToString(StatusDto.serializer(), app.hub.mergedStatus(proxyOk))
 
+    /**
+     * GET /api/history?heater=<label>&hours=<h>&hubId=<id>&local=1
+     *
+     * A heater keeps the same label while its owner changes, so the answer is the union of this
+     * hub's rows and every reachable peer's rows. `local=1` makes a peer answer from its own database
+     * only and never fan out again, which is what keeps two hubs from proxying each other forever.
+     *
+     * Rows are merged, de-duplicated by (ts, hubId), sorted by ts and thinned evenly when there are
+     * more than [MAX_HISTORY_POINTS]; the heater is only "unknown" (404) when neither this hub nor any
+     * peer has it configured. Answers are cached for [HISTORY_TTL_MS] so the remote app's refreshes
+     * stay cheap.
+     */
     private suspend fun history(q: Map<String, String>): Response {
-        val label = q["heater"] ?: ""
-        val h = app.heaters.byLabel(label) ?: return text(404, "unknown heater $label")
-        val hours = q["hours"]?.toDoubleOrNull() ?: 24.0
-        val since = System.currentTimeMillis() - (hours * 3_600_000.0).toLong()
-        val readings = app.db.readings().since(h.id, since, q["hubId"]?.takeIf { it.isNotBlank() })
-        val rssi = app.db.rssi().since(h.id, since)
-        val rows = readings.map { r ->
-            val near = rssi.minByOrNull { kotlin.math.abs(it.ts - r.ts) }
+        val label = q["heater"]?.trim().orEmpty()
+        if (label.isEmpty()) return text(400, "heater required")
+        val hours = (q["hours"]?.toDoubleOrNull() ?: 24.0).let { if (it <= 0.0) 24.0 else it }
+            .coerceIn(MIN_HISTORY_HOURS, MAX_HISTORY_HOURS)
+        val hubFilter = q["hubId"]?.trim()?.takeIf { it.isNotEmpty() }
+        val localOnly = q["local"]?.trim()?.lowercase() in LOCAL_ONLY_VALUES
+        val key = (if (localOnly) "L|" else "A|") + label.lowercase() + "|" + hours + "|" + (hubFilter ?: "")
+        val now = System.currentTimeMillis()
+        historyCache[key]?.let { (at, body) -> if (now - at < HISTORY_TTL_MS) return jsonResponse(body) }
+
+        val since = now - (hours * 3_600_000.0).toLong()
+        val local = app.heaters.byLabel(label)
+        var known = local != null
+        val rows = mutableListOf<HistoryDto>()
+        if (local != null) rows += localHistory(local.id, since, hubFilter)
+        if (!localOnly) {
+            val token = app.settings.hubToken
+            val path = "/api/history?heater=" + URLEncoder.encode(label, "UTF-8").replace("+", "%20") +
+                "&hours=" + hours + "&local=1" +
+                (hubFilter?.let { "&hubId=" + URLEncoder.encode(it, "UTF-8") } ?: "")
+            val replies = coroutineScope {
+                app.settings.peerUrls().map { base ->
+                    async { PeerClient.get(base, path, token, HubRuntime.PROXY_HEADER, PEER_TIMEOUT_MS) }
+                }.awaitAll()
+            }
+            for (reply in replies) {
+                if (reply == null || !reply.ok) continue
+                val list = runCatching {
+                    peerJson.decodeFromString(ListSerializer(HistoryDto.serializer()), reply.body)
+                }.getOrNull() ?: continue
+                // A 200 from a peer means it knows the heater, even when it has no rows in range.
+                known = true
+                rows += list
+            }
+        }
+        if (!known && rows.isEmpty()) return text(404, "unknown heater $label")
+        val merged = mergeHistory(rows)
+        val body = json.encodeToString(ListSerializer(HistoryDto.serializer()), merged)
+        if (historyCache.size > HISTORY_CACHE_MAX) historyCache.clear()
+        historyCache[key] = now to body
+        return jsonResponse(body)
+    }
+
+    /** This hub's stored rows for one heater, oldest first, with the nearest RSSI sample of each. */
+    private suspend fun localHistory(heaterId: String, since: Long, hubFilter: String?): List<HistoryDto> {
+        val readings = app.db.readings().since(heaterId, since, hubFilter)
+        if (readings.isEmpty()) return emptyList()
+        val rssi = app.db.rssi().since(heaterId, since)
+        return readings.map { r ->
+            val near = if (rssi.isEmpty()) null else rssi.minByOrNull { kotlin.math.abs(it.ts - r.ts) }
             HistoryDto(
                 ts = r.ts / 1000,
                 mode = modeString(r),
@@ -223,7 +324,22 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
                 hubId = r.hubId,
             )
         }
-        return jsonResponse(json.encodeToString(ListSerializer(HistoryDto.serializer()), rows))
+    }
+
+    /** De-duplicate by (ts, hubId), sort by ts, then thin evenly down to [MAX_HISTORY_POINTS]. */
+    private fun mergeHistory(rows: List<HistoryDto>): List<HistoryDto> {
+        val seen = HashSet<Pair<Long, String?>>(rows.size * 2)
+        val unique = rows.filter { seen.add(it.ts to it.hubId) }.sortedBy { it.ts }
+        if (unique.size <= MAX_HISTORY_POINTS) return unique
+        val out = ArrayList<HistoryDto>(MAX_HISTORY_POINTS)
+        var previous = -1
+        for (i in 0 until MAX_HISTORY_POINTS) {
+            val idx = (i.toLong() * (unique.size - 1) / (MAX_HISTORY_POINTS - 1)).toInt()
+            if (idx == previous) continue
+            out += unique[idx]
+            previous = idx
+        }
+        return out
     }
 
     /** GET /api/logs?since=<unix>&level=&category=&heater=&limit=500 */
@@ -274,9 +390,10 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
         val rest = r.path.removePrefix("/api/heater/")
         val slash = rest.indexOf('/')
         if (slash <= 0) return text(404, "not found")
-        val label = decode(rest.substring(0, slash))
+        val label = decode(rest.substring(0, slash)).trim()
         val what = rest.substring(slash + 1)
-        val h = app.heaters.byLabel(label) ?: return text(404, "unknown heater $label")
+        if (label.isEmpty()) return text(400, "heater required")
+        val local = app.heaters.byLabel(label)
         val raw = String(r.body, StandardCharsets.UTF_8)
         val body = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrDefault(JsonObject(emptyMap()))
         fun field(name: String): JsonPrimitive? = runCatching { body[name]?.jsonPrimitive }.getOrNull()
@@ -300,12 +417,16 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
             else -> return text(404, "not found")
         }
 
-        // Another hub owns this heater: forward, never touch the radio here.
-        val owner = app.hub.ownerOf(label)
-        val peer = owner?.takeIf { it.url != null }
-        val id = CommandTracker.create(label, action, peer?.hubName)
-        HubLog.info(HubLog.COMMAND, "$remote $what $label: ${if (peer != null) "forwarding to ${peer.hubName}" else "local"} ($id)", label)
-        if (peer != null) startForward(id, label, what, raw, peer) else startLocal(id, h, what, temp, mode)
+        // A heater only a peer has configured is still a valid request here (its label comes from the
+        // merged /api/status), so ownership decides who runs it: forward or do it on this radio.
+        val owner = app.hub.ownerFor(label) ?: return text(404, "unknown heater $label")
+        val peer = owner.takeIf { it.url != null }
+        if (peer == null && local == null) return text(404, "unknown heater $label")
+        val name = local?.label ?: label
+        val id = CommandTracker.create(name, action, peer?.hubName)
+        HubLog.info(HubLog.COMMAND, "$remote $what $name: ${if (peer != null) "forwarding to ${peer.hubName}" else "local"} ($id)", name)
+        if (peer != null) startForward(id, name, what, raw, peer)
+        else startLocal(id, local!!, what, temp, mode)
 
         if (r.query["wait"] != "1") {
             val cmd = CommandTracker.get(id) ?: return text(500, "command lost")
@@ -344,7 +465,7 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
     private fun startForward(id: String, label: String, what: String, raw: String, owner: Owner) {
         val scope = jobScope ?: return CommandTracker.fail(id, "hub server not running")
         scope.launch(Dispatchers.IO) {
-            val fwd = app.hub.forwardCommand(label, what, raw)
+            val fwd = app.hub.forwardCommand(owner, label, what, raw)
             if (fwd == null) {
                 CommandTracker.fail(id, "owner hub ${owner.hubName} unreachable")
                 return@launch
@@ -418,6 +539,25 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
 
         /** How long ?wait=1 (and a forwarding hub) waits for a command to finish. */
         private const val WAIT_TIMEOUT_MS = 120_000L
+
+        /** Delay before the accept loop tries to bind again after a failure or a rebind request. */
+        private const val REBIND_DELAY_MS = 2_000L
+
+        /** A peer's history answer is capped at this; it must stay below the hub's own WAIT budget. */
+        private const val PEER_TIMEOUT_MS = 4_000
+
+        /** History answers are cached this long: the remote app re-requests on every chart repaint. */
+        private const val HISTORY_TTL_MS = 30_000L
+
+        /** Downsampling target; a 30-day window at one poll a minute is far more than this. */
+        private const val MAX_HISTORY_POINTS = 5_000
+
+        private const val HISTORY_CACHE_MAX = 64
+        private const val MIN_HISTORY_HOURS = 0.02
+        private const val MAX_HISTORY_HOURS = 24.0 * 31
+
+        /** Query values that ask for "answer from your own database only, never fan out". */
+        private val LOCAL_ONLY_VALUES = setOf("1", "true", "yes")
     }
 }
 

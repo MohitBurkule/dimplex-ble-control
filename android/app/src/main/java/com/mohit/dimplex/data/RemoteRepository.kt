@@ -1,5 +1,10 @@
 package com.mohit.dimplex.data
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.util.Log
 import com.mohit.dimplex.hub.CommandDto
 import com.mohit.dimplex.hub.EventDto
@@ -21,6 +26,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import java.io.IOException
@@ -34,10 +41,15 @@ import java.net.URLEncoder
  * over Wi-Fi/Tailscale using the same JSON API a browser uses. No Bluetooth, no local polling, no
  * writes to the local database.
  *
- * GET /api/status is polled every [POLL_MS] while the app is visible; failure keeps the last data
- * (marked stale) and flips [connection] offline so the UI can say "Hub unreachable".
+ * GET /api/status is polled every [POLL_MS] while the app is visible. While the hub is unreachable
+ * the retry interval backs off to [MAX_RETRY_MS] but never gives up, and a
+ * [ConnectivityManager.NetworkCallback] (default network + VPN transport) makes recovery immediate:
+ * as soon as Wi-Fi or the Tailscale tunnel is back the status and hubs are re-fetched instead of
+ * waiting for the next tick. Failure keeps the last data (marked stale) and flips [connection]
+ * offline so the UI can say "Hub unreachable".
  */
-class RemoteRepository(private val settings: Settings) : HeaterSource {
+class RemoteRepository(context: Context, private val settings: Settings) : HeaterSource {
+    private val ctx = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _heaters = MutableStateFlow<List<HeaterView>>(emptyList())
     override val heaters: StateFlow<List<HeaterView>> = _heaters
@@ -50,16 +62,26 @@ class RemoteRepository(private val settings: Settings) : HeaterSource {
     val hubs: StateFlow<List<HubDto>> = _hubs
     override val isRemote = true
     private var job: Job? = null
+    private var debounceJob: Job? = null
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
+
+    /** One poll at a time: the loop and the network callback must not interleave. */
+    private val pollLock = Mutex()
+
+    /** Current retry interval while offline; 0 means "online, use [POLL_MS]". */
+    private var backoffMs = 0L
 
     override fun start() {
         if (job?.isActive == true) return
+        backoffMs = 0L
+        registerNetworkWatch()
         job = scope.launch {
             var tick = 0
             while (isActive) {
                 refreshStatus()
                 if (tick % 2 == 0) refreshHubs()
                 tick++
-                delay(POLL_MS)
+                delay(nextDelay())
             }
         }
     }
@@ -67,25 +89,93 @@ class RemoteRepository(private val settings: Settings) : HeaterSource {
     override fun stop() {
         job?.cancel()
         job = null
+        debounceJob?.cancel()
+        debounceJob = null
+        unregisterNetworkWatch()
+    }
+
+    /**
+     * Refresh now without waiting for the next tick (app came to the foreground, remote mode was
+     * switched on, pull to refresh). Starts polling when it was not running yet.
+     */
+    fun kick() {
+        backoffMs = 0L
+        if (job?.isActive != true) {
+            start()
+            return
+        }
+        scheduleRefresh()
+    }
+
+    /** Debounced immediate refresh: a network change fires several callbacks in a row. */
+    private fun scheduleRefresh() {
+        if (job?.isActive != true) return
+        backoffMs = 0L
+        debounceJob?.cancel()
+        debounceJob = scope.launch {
+            delay(NETWORK_DEBOUNCE_MS)
+            refreshStatus()
+            refreshHubs()
+        }
+    }
+
+    /** Online: steady [POLL_MS]. Offline: 2 s, 4 s, 8 s, then [MAX_RETRY_MS] forever. */
+    private fun nextDelay(): Long {
+        if (_connection.value.online) {
+            backoffMs = 0L
+            return POLL_MS
+        }
+        backoffMs = if (backoffMs <= 0L) FIRST_RETRY_MS else (backoffMs * 2).coerceAtMost(MAX_RETRY_MS)
+        return backoffMs
+    }
+
+    /**
+     * Watch the network while polling: a new default network, a VPN (Tailscale) coming up or any
+     * capability change triggers an immediate refresh, so coming out of a tunnel drop does not mean
+     * waiting out the poll interval.
+     */
+    private fun registerNetworkWatch() {
+        if (netCallback != null) return
+        val cm = runCatching { ctx.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = scheduleRefresh()
+            override fun onLost(network: Network) = scheduleRefresh()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = scheduleRefresh()
+        }
+        val onDefault = runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess
+        val onVpn = runCatching {
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_VPN).build(), cb,
+            )
+        }.isSuccess
+        if (onDefault || onVpn) netCallback = cb
+    }
+
+    private fun unregisterNetworkWatch() {
+        val cb = netCallback ?: return
+        netCallback = null
+        runCatching { ctx.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
     }
 
     /** One GET /api/status; on failure the previous heaters stay, flagged stale. */
     suspend fun refreshStatus() {
-        val base = settings.remoteBaseUrl()
-        if (base.isEmpty()) {
-            fail("No hub address configured")
-            return
-        }
-        try {
-            val dto = withContext(Dispatchers.IO) {
-                peerJson.decodeFromString(StatusDto.serializer(), get(base, "/api/status", settings.remoteToken))
+        pollLock.withLock {
+            val base = settings.remoteBaseUrl()
+            if (base.isEmpty()) {
+                fail("No hub address configured")
+                return
             }
-            _heaters.value = dto.heaters.map { view(it) }
-            _connection.value = ConnectionState(online = true, lastOkTs = System.currentTimeMillis(), hubName = dto.hub)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            fail(e.message ?: e.javaClass.simpleName)
+            try {
+                val dto = withContext(Dispatchers.IO) {
+                    peerJson.decodeFromString(StatusDto.serializer(), get(base, "/api/status", settings.remoteToken))
+                }
+                _heaters.value = dto.heaters.map { view(it) }
+                succeed(dto.hub)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                fail(e.message ?: e.javaClass.simpleName)
+            }
         }
     }
 
@@ -223,13 +313,31 @@ class RemoteRepository(private val settings: Settings) : HeaterSource {
     /** Adopt a whole status snapshot (POST replies from hubs that have no command tracker). */
     private fun adopt(dto: StatusDto) {
         _heaters.value = dto.heaters.map { view(it) }
-        _connection.value = ConnectionState(online = true, lastOkTs = System.currentTimeMillis(), hubName = dto.hub)
+        succeed(dto.hub)
+    }
+
+    private fun succeed(hubName: String?) {
+        val now = System.currentTimeMillis()
+        _connection.update { c ->
+            c.copy(
+                online = true,
+                lastOkTs = now,
+                lastError = null,
+                offlineSince = null,
+                // Only a real recovery counts: the very first connection is not a "reconnect".
+                reconnectedAt = if (!c.online && c.offlineSince != null) now else c.reconnectedAt,
+                hubName = hubName?.takeIf { it.isNotBlank() } ?: c.hubName,
+            )
+        }
     }
 
     private fun fail(message: String) {
         // Keep the last data on screen, clearly marked as old.
+        val now = System.currentTimeMillis()
         _heaters.update { list -> list.map { it.copy(stale = true) } }
-        _connection.update { it.copy(online = false, lastError = message) }
+        _connection.update { c ->
+            c.copy(online = false, lastError = message, offlineSince = c.offlineSince ?: now, reconnectedAt = null)
+        }
     }
 
     private fun view(s: HeaterStatusDto): HeaterView {
@@ -253,8 +361,11 @@ class RemoteRepository(private val settings: Settings) : HeaterSource {
 
     private class Reply(val status: Int, val body: String)
 
-    private fun message(reply: Reply): String =
-        reply.body.trim().ifEmpty { "HTTP " + reply.status }.take(300)
+    /** The hub's own error text when it sent one, else just the HTTP status. */
+    private fun message(reply: Reply): String {
+        val text = reply.body.trim()
+        return if (text.isEmpty()) "HTTP ${reply.status}" else "HTTP ${reply.status}: ${text.take(300)}"
+    }
 
     private fun get(base: String, path: String, token: String): String {
         val reply = request(base, "GET", path, null, token)
@@ -290,7 +401,17 @@ class RemoteRepository(private val settings: Settings) : HeaterSource {
 
     companion object {
         private const val TAG = "RemoteHub"
-        const val POLL_MS = 15_000L
+
+        /** Poll interval while the hub answers. */
+        const val POLL_MS = 10_000L
+
+        /** First retry after a failure; doubles up to [MAX_RETRY_MS]. */
+        private const val FIRST_RETRY_MS = 2_000L
+        private const val MAX_RETRY_MS = 15_000L
+
+        /** A network change fires several callbacks; one refresh after this delay is enough. */
+        private const val NETWORK_DEBOUNCE_MS = 1_000L
+
         private const val TIMEOUT_MS = 4_000
 
         /** How often a running command is polled at GET /api/commands/<id>. */

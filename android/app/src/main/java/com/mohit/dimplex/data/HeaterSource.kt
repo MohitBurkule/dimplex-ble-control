@@ -48,6 +48,10 @@ data class ConnectionState(
     val lastError: String? = null,
     /** Hub name as reported by GET /api/status. */
     val hubName: String? = null,
+    /** Epoch ms when the hub became unreachable; null while online. */
+    val offlineSince: Long? = null,
+    /** Epoch ms of the last recovery (offline -> online), for the "Reconnected to …" banner. */
+    val reconnectedAt: Long? = null,
 )
 
 /** The steps a heater command goes through, in the order the progress strip shows them. */

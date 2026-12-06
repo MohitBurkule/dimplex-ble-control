@@ -42,12 +42,30 @@ the page and the hub's polling share one queue, so they never collide with each 
 tempC, health}`, `wifi {connected, ssid, rssiDbm, linkMbps, frequencyMHz, ip}`, `network {tailscaleUp,
 tailscaleIp, allIps}` (`tailscaleUp` = a `tun*` interface holds a 100.64.0.0/10 address), `bluetooth
 {enabled}`, per-heater link health (`ownedByThisHub`, `lastOkTs`, `lastErrorTs`, `lastError`,
-`consecutiveFailures`, `okCount`, `failCount`, plus the strongest recent `rssi`), `memory` and `serverTime`.
+`consecutiveFailures`, `okCount`, `failCount`, plus the strongest recent `rssi`), `tailscale {up,
+lastUpTs, lastDownTs, downCountLast24h}`, `memory` and `serverTime`.
 Without the location permission Android hides the SSID; the field is then null.
 
 The web page shows a **Hub status** card at the top (battery, Wi-Fi SSID and dBm, Tailscale up/down,
 uptime, version, per-heater link health), `/api/hubs` lists every hub side by side, and the app shows the
 same numbers under Settings → Hub status while hub mode is on.
+
+#### If the hub drops off Tailscale
+The hub can only be reached over Tailscale, and Android is allowed to kill the VPN. The hub logs every
+transition (category `HUB`, "Tailscale tunnel down"), writes it to the `telemetry` table immediately and
+raises a high-priority notification with a shortcut to the Tailscale app; `GET /api/hub` reports
+`tailscale {up, lastUpTs, lastDownTs, downCountLast24h}` and the Hubs card shows the outages. A checklist
+to keep the tunnel up:
+
+1. Tailscale → Settings → **Always-on VPN** for the tailnet (and allow it on untrusted networks).
+2. Disable battery optimisation for **Tailscale** and for **Dimplex** (Dimplex has a button for itself in
+   Settings).
+3. Keep Wi-Fi on during sleep (Developer options / Wi-Fi → "Keep Wi-Fi on during sleep: always").
+4. Disable **key expiry** for the hub device in the Tailscale admin console, so the tunnel does not drop
+   out after the key lifetime.
+
+The hub also re-binds its `ServerSocket` whenever the network interfaces change and restarts its accept
+loop if it died, so the fix is usually "bring Tailscale back, wait a second".
 
 #### Logs and telemetry
 Every BLE connect/read/write failure, a success summary per poll, every HTTP request (method, path, status,
@@ -79,8 +97,18 @@ so every heater has exactly one owning hub. Run hub mode on any number of spare 
 Ownership changes are logged. Non-owners do not connect: they serve the owner's data by proxying
 `GET /api/status` (cached 30 s, 3 s timeout, `ownerHubId`/`ownerHubName`/`stale` fields) and forward
 `POST /api/heater/...` commands to the owner with the shared token. `GET /api/hubs` returns this hub plus
-every reachable peer, and `GET /api/history` takes an optional `hubId` filter because every reading row now
-carries the id of the hub that recorded it.
+every reachable peer.
+
+`GET /api/history?heater=<label>&hours=<h>` answers for the whole home, not one database: it unions this
+hub's rows with every reachable peer's rows, fetched in parallel with `&local=1` (a peer then answers from
+its own database only and never fans out again, which is what stops two hubs from proxying each other
+forever). Rows are merged, de-duplicated by `(ts, hubId)` and sorted by `ts`; more than 5000 points are
+thinned evenly for the chart. A heater label that only a peer has configured still answers, and only a
+label nobody knows returns 404 `unknown heater`. Answers are cached for 30 s per (heater, range), so
+repainting the app's chart is cheap. An optional `hubId` filter limits the rows to one recording hub.
+Commands (`POST /api/heater/<label>/{temp,mode,refresh}`) resolve the label the same way: case-insensitive,
+trimmed, URL-decoded, and forwarded to whichever hub actually owns the heater — a label that comes from the
+merged `/api/status` is never rejected just because this hub has no local config for it.
 
 ### Control from afar
 When you are away from home the everyday phone has no Bluetooth reach to the heaters, so it can use the
@@ -90,14 +118,20 @@ hub instead of the radios:
    full `http://host:port`; the scheme defaults to `http` and the port to `8080`), the same **Hub token**
    if you set one, and turn **Remote hub mode** on.
 2. Tap **Test connection**: it shows the hub's name, battery percentage and heater count, or the error.
-3. The app now stops BLE scanning and local polling, polls `GET /api/status` every 15 s while it is on
+3. The app now stops BLE scanning and local polling, polls `GET /api/status` every 10 s while it is on
    screen, and shows the same dashboard cards from the hub's data: room temperature, target, mode
    (including Off), heating/watts, owning hub and age. When the hub cannot be reached the last data stays
-   on screen, marked stale, behind a **Hub unreachable** banner.
-4. Detail keeps working: the chart loads `GET /api/history?heater=<label>&hours=<range>`. Temperature and
-   mode changes (`POST /api/heater/<label>/{temp,mode}`, `refresh`) apply to the real heater and report
-   their progress while they run (see below); its **Log (from …)** section shows the hub's events for
-   that heater.
+   on screen, marked stale, behind a **Hub unreachable since HH:MM — retrying** banner with a Retry button;
+   retries back off 2 s, 4 s, 8 s and then every 15 s, and a network callback (default network plus the
+   VPN transport) refreshes the moment Wi-Fi or Tailscale comes back, so a hub that reappears shows up in
+   about a second and a **Reconnected to <hub>** banner confirms it for 3 s. Coming back to the foreground
+   or turning remote mode on refreshes immediately. The Hubs card has its own **Refresh** button.
+4. Detail keeps working: the chart loads `GET /api/history?heater=<label>&hours=<range>`, which the hub
+   aggregates across all hubs, and reloads when the connection comes back. If the hub has fewer than two
+   readings in the range the screen says "Only N reading(s) stored on the hub in this range" instead of
+   drawing an empty chart. Temperature and mode changes
+   (`POST /api/heater/<label>/{temp,mode}`, `refresh`) apply to the real heater and report their progress
+   while they run (see below); its **Log (from …)** section shows the hub's events for that heater.
 5. A **Hubs** card lists every hub from `GET /api/hubs` (battery, charging, Wi-Fi, Tailscale, version), and
    the info icon opens a **Hub logs** screen over `GET /api/logs`.
 

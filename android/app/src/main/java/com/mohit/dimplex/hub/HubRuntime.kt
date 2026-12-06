@@ -23,6 +23,9 @@ data class Owner(val hubId: String, val hubName: String, val url: String?)
 /** A command this hub forwarded to [owner], plus the owner's own command for it. */
 data class Forwarded(val owner: Owner, val command: CommandDto)
 
+/** A change of the hub's Tailscale tunnel, reported by the 30 s watchdog in TrackerService. */
+data class TailscaleFlip(val up: Boolean, val ts: Long)
+
 /**
  * Multi-hub coordination.
  *
@@ -78,12 +81,28 @@ class HubRuntime(context: Context) {
 
     fun thisHub() = Owner(settings.hubId, settings.hubName, null)
 
-    fun ownerOf(label: String): Owner? = owners[label.lowercase()]
+    fun ownerOf(label: String): Owner? = owners[label.trim().lowercase()]
+
+    /**
+     * Who may answer for [label]: this hub when the heater is configured here, otherwise the peer
+     * that has it configured (a hub's /api/status shows the merged heater list, so a remote client
+     * may legitimately ask about a heater only a peer owns). Null when nobody in the home knows it.
+     */
+    suspend fun ownerFor(label: String): Owner? = withContext(Dispatchers.IO) {
+        val l = label.trim()
+        if (l.isEmpty()) return@withContext null
+        val local = app.heaters.byLabel(l)
+        if (local != null) return@withContext owners[local.label.lowercase()] ?: thisHub()
+        owners[l.lowercase()]?.let { return@withContext it }
+        val peer = peerHubs().firstOrNull { p -> p.dto.heaters.any { it.label.equals(l, true) } }
+        peer?.let { return@withContext Owner(it.dto.hubId, it.dto.hubName, it.url) }
+        null
+    }
 
     /** True when this phone may open the BLE link to [label]. Unknown heaters default to yes. */
     fun isOwner(label: String): Boolean {
         if (!settings.hubEnabled) return true
-        val o = owners[label.lowercase()] ?: return true
+        val o = ownerOf(label) ?: return true
         return o.url == null
     }
 
@@ -157,7 +176,7 @@ class HubRuntime(context: Context) {
                 rssi = rssi[h.label],
             )
         }
-        Telemetry.hubDto(ctx, heaters)
+        Telemetry.hubDto(ctx, heaters, tailscaleStatus())
     }
 
     /** This hub plus every peer that answered. */
@@ -193,6 +212,84 @@ class HubRuntime(context: Context) {
             "battery=${b.percent ?: "?"}% charging=${b.charging} wifi=${w.rssiDbm ?: "?"}dBm " +
                 "tailscale=${if (n.tailscaleUp) "up" else "down"} free=${m.freeMb}MB"
         )
+    }
+
+    // ---- tailscale watchdog ------------------------------------------------------------------
+
+    /** Last sampled tunnel state of this process; null until the first sample. */
+    @Volatile
+    private var tailscaleWasUp: Boolean? = null
+
+    @Volatile
+    private var tailscaleUpTs: Long? = null
+
+    @Volatile
+    private var tailscaleDownTs: Long? = null
+
+    private val tailscaleLock = Any()
+
+    /**
+     * Sample the tunnel. When it flipped since the last sample, log it, write a telemetry row at once
+     * (so the 5-minute snapshots are not the only evidence of an outage) and return the transition;
+     * null when nothing changed. Called every 30 s by TrackerService while hub mode is on.
+     */
+    suspend fun checkTailscale(): TailscaleFlip? = withContext(Dispatchers.IO) {
+        val up = Telemetry.network().tailscaleUp
+        val flip = synchronized(tailscaleLock) {
+            val previous = tailscaleWasUp
+            tailscaleWasUp = up
+            if (previous == up) return@synchronized null
+            val now = System.currentTimeMillis()
+            if (up) tailscaleUpTs = now else tailscaleDownTs = now
+            TailscaleFlip(up, now)
+        } ?: return@withContext null
+        if (flip.up) HubLog.info(HubLog.HUB, "Tailscale tunnel up: remote phones can reach this hub")
+        else HubLog.warn(HubLog.HUB, "Tailscale tunnel down: remote phones cannot reach this hub")
+        runCatching { recordTailscaleRow(flip.up) }
+        flip
+    }
+
+    /** Immediately record the current state, so an outage shows up in /api/telemetry history. */
+    private suspend fun recordTailscaleRow(up: Boolean) {
+        val b = Telemetry.battery(ctx)
+        val w = Telemetry.wifi(ctx)
+        val m = Telemetry.memory()
+        app.db.telemetry().insert(
+            TelemetrySample(
+                ts = System.currentTimeMillis(),
+                hubId = settings.hubId,
+                batteryPct = b.percent,
+                charging = b.charging,
+                wifiRssi = w.rssiDbm,
+                linkMbps = w.linkMbps,
+                tailscaleUp = up,
+                freeMb = m.freeMb,
+            )
+        )
+    }
+
+    /** Tunnel state now, plus the last up/down samples and the outage count of the last 24 h. */
+    suspend fun tailscaleStatus(): TailscaleDto = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val up = runCatching { Telemetry.network().tailscaleUp }.getOrDefault(false)
+        val rows = runCatching { app.db.telemetry().since(now - 24 * 3_600_000L) }.getOrDefault(emptyList())
+        var lastUp: Long? = null
+        var lastDown: Long? = null
+        var downs = 0
+        var previous: Boolean? = null
+        for (r in rows) {
+            val u = r.tailscaleUp ?: continue
+            if (u) lastUp = r.ts else lastDown = r.ts
+            if (previous == true && !u) downs++
+            previous = u
+        }
+        val liveUp = maxOf(lastUp ?: 0L, tailscaleUpTs ?: 0L).takeIf { it > 0L }
+        val liveDown = maxOf(lastDown ?: 0L, tailscaleDownTs ?: 0L).takeIf { it > 0L }
+        // Both are reported regardless of the current state: "last down" is what a user looks for
+        // right after the tunnel came back.
+        lastUp = liveUp
+        lastDown = liveDown
+        TailscaleDto(up = up, lastUpTs = lastUp, lastDownTs = lastDown, downCountLast24h = downs)
     }
 
     // ---- peers -------------------------------------------------------------------------------
@@ -389,14 +486,13 @@ class HubRuntime(context: Context) {
     }
 
     /**
-     * Send a command for a heater this hub does not own to its owner. Null when there is nobody to
-     * forward to or the owner did not accept the command; otherwise the owner's accepted command,
-     * whose id this hub then polls to mirror the owner's stages.
+     * Send a command for a heater this hub does not own to [owner]. Null when the owner did not
+     * accept the command; otherwise the owner's accepted command, whose id this hub then polls to
+     * mirror the owner's stages.
      */
-    suspend fun forwardCommand(label: String, what: String, body: String): Forwarded? = withContext(Dispatchers.IO) {
-        val owner = owners[label.lowercase()] ?: return@withContext null
+    suspend fun forwardCommand(owner: Owner, label: String, what: String, body: String): Forwarded? = withContext(Dispatchers.IO) {
         val url = owner.url ?: return@withContext null
-        val path = "/api/heater/" + URLEncoder.encode(label, "UTF-8").replace("+", "%20") + "/" + what
+        val path = "/api/heater/" + URLEncoder.encode(label.trim(), "UTF-8").replace("+", "%20") + "/" + what
         val reply = PeerClient.post(url, path, settings.hubToken, body)
         val dto = reply?.takeIf { it.ok }?.let { r ->
             runCatching { peerJson.decodeFromString(CommandDto.serializer(), r.body) }.getOrNull()

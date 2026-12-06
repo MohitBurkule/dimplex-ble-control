@@ -23,7 +23,8 @@ object PeerClient {
         path: String,
         token: String,
         headers: Map<String, String> = emptyMap(),
-    ): Reply? = call(baseUrl, path, token, "GET", null, headers)
+        timeoutMs: Int = TIMEOUT_MS,
+    ): Reply? = call(baseUrl, path, token, "GET", null, headers, timeoutMs)
 
     fun post(
         baseUrl: String,
@@ -31,7 +32,8 @@ object PeerClient {
         token: String,
         body: String,
         headers: Map<String, String> = emptyMap(),
-    ): Reply? = call(baseUrl, path, token, "POST", body, headers)
+        timeoutMs: Int = TIMEOUT_MS,
+    ): Reply? = call(baseUrl, path, token, "POST", body, headers, timeoutMs)
 
     private fun call(
         baseUrl: String,
@@ -40,14 +42,15 @@ object PeerClient {
         method: String,
         payload: String?,
         headers: Map<String, String>,
+        timeoutMs: Int,
     ): Reply? {
         var conn: HttpURLConnection? = null
         return try {
             val c = URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection
             conn = c
             c.requestMethod = method
-            c.connectTimeout = TIMEOUT_MS
-            c.readTimeout = TIMEOUT_MS
+            c.connectTimeout = timeoutMs
+            c.readTimeout = timeoutMs
             c.instanceFollowRedirects = false
             c.setRequestProperty("Accept", "application/json")
             if (token.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $token")

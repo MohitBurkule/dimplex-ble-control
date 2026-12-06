@@ -60,6 +60,9 @@ import com.mohit.dimplex.data.ConnectionState
 import com.mohit.dimplex.data.HeaterView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /** Ticks so "3m ago" labels and hour windows stay fresh without another flow. */
 @Composable
@@ -92,12 +95,21 @@ fun DashboardScreen(nav: NavController) {
     val scope = rememberCoroutineScope()
     val now = rememberNow()
     val avgHours = if (remote) 24 else app.settings.avgHours
+    // "Reconnected to <hub>" for exactly 3 s after a recovery, then it disappears on its own.
+    var reconnectedAt by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(conn.reconnectedAt) {
+        val at = conn.reconnectedAt
+        reconnectedAt = at
+        if (at == null) return@LaunchedEffect
+        delay(3_000)
+        if (reconnectedAt == at) reconnectedAt = null
+    }
 
     Scaffold(topBar = {
         TopAppBar(title = { Text(if (remote) "Dimplex (remote hub)" else "Dimplex Heaters") }, actions = {
             IconButton(onClick = {
-                scope.launch {
-                    try { source.pollAll() } catch (e: Exception) { Toast.makeText(ctx, "Refresh failed: ${e.message}", Toast.LENGTH_LONG).show() }
+                ctx.app.appScope.launch {
+                    try { source.pollAll() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { Toast.makeText(ctx, "Refresh failed: ${e.message}", Toast.LENGTH_LONG).show() }
                 }
             }) { Icon(Icons.Default.Refresh, "Refresh all") }
             if (remote) {
@@ -113,7 +125,21 @@ fun DashboardScreen(nav: NavController) {
         LazyColumn(Modifier.fillMaxSize().padding(pad).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (remote) {
                 if (!conn.online) item { UnreachableBanner(conn, now) }
-                item { RemoteHubsCard() }
+                if (reconnectedAt != null && conn.online) item { ReconnectedBanner(conn) }
+                item {
+                    RemoteHubsCard(onRefresh = {
+                        app.appScope.launch {
+                            try {
+                                app.remote.kick()
+                                source.pollAll()
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Toast.makeText(ctx, "Refresh failed: ${e.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    })
+                }
             } else {
                 item {
                     val nearest = heaters.filter { it.rssi != null }.maxByOrNull { it.rssi ?: Double.NEGATIVE_INFINITY }
@@ -160,20 +186,38 @@ fun DashboardScreen(nav: NavController) {
 private fun UnreachableBanner(conn: ConnectionState, now: Long) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val clock = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Hub unreachable", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onErrorContainer)
+            Text(
+                conn.offlineSince?.let { "Hub unreachable since ${clock.format(Date(it))} — retrying" }
+                    ?: "Hub unreachable — retrying",
+                style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onErrorContainer,
+            )
             Text(
                 (conn.lastOkTs?.let { "last contact ${ageText(it, now)}" } ?: "no data received yet") +
                     (conn.lastError?.let { " · $it" } ?: ""),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer,
             )
             OutlinedButton(onClick = {
-                scope.launch {
-                    try { ctx.app.source.pollAll() } catch (e: Exception) { Toast.makeText(ctx, e.message, Toast.LENGTH_LONG).show() }
+                ctx.app.appScope.launch {
+                    try { ctx.app.source.pollAll() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { Toast.makeText(ctx, e.message, Toast.LENGTH_LONG).show() }
                 }
-            }) { Text("Retry") }
+            }) { Text("Retry now") }
         }
+    }
+}
+
+/** Briefly confirms a recovery: the hub answered again after being unreachable. */
+@Composable
+private fun ReconnectedBanner(conn: ConnectionState) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+        Text(
+            "Reconnected to ${conn.hubName?.takeIf { it.isNotBlank() } ?: "the hub"}",
+            Modifier.padding(12.dp),
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+        )
     }
 }
 
@@ -195,9 +239,9 @@ private fun HeaterCard(
     var lastCommand by remember(view.key) { mutableStateOf<suspend () -> Unit>({}) }
     val busy = cmd?.running == true
 
-    fun run(desc: String, block: suspend () -> Unit) = scope.launch {
+    fun run(desc: String, block: suspend () -> Unit) = ctx.app.appScope.launch {
         lastCommand = block
-        try { block() } catch (e: Exception) { Toast.makeText(ctx, "$desc failed: ${e.message}", Toast.LENGTH_LONG).show() }
+        try { block() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { Toast.makeText(ctx, "$desc failed: ${e.message}", Toast.LENGTH_LONG).show() }
     }
 
     Card(Modifier.fillMaxWidth().clickable(onClick = onOpen)) {

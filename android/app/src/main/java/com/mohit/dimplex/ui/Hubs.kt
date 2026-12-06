@@ -2,15 +2,18 @@ package com.mohit.dimplex.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Card
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -22,12 +25,15 @@ import com.mohit.dimplex.hub.HubDto
  * version. Only meaningful in remote mode, where the hub's own view is all we have.
  */
 @Composable
-fun RemoteHubsCard() {
+fun RemoteHubsCard(onRefresh: (() -> Unit)? = null) {
     val app = LocalContext.current.app
     val hubs by app.remote.hubs.collectAsState()
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Hubs", style = MaterialTheme.typography.titleMedium)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Hubs", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                if (onRefresh != null) TextButton(onClick = onRefresh) { Text("Refresh") }
+            }
             if (hubs.isEmpty()) Text("Reading hub status…", style = MaterialTheme.typography.bodySmall)
             hubs.forEachIndexed { i, hub ->
                 if (i > 0) HorizontalDivider(Modifier.padding(vertical = 6.dp))
@@ -42,6 +48,8 @@ private fun HubLines(h: HubDto) {
     val b = h.battery
     val w = h.wifi
     val n = h.network
+    val t = h.tailscale
+    val now = rememberNow(30_000)
     Text(h.hubName.ifBlank { h.hubId.take(8) }, style = MaterialTheme.typography.titleSmall)
     Text(
         "Battery " + (b?.percent?.let { "$it%" } ?: "?") +
@@ -56,8 +64,12 @@ private fun HubLines(h: HubDto) {
         style = MaterialTheme.typography.bodySmall,
     )
     Text(
-        "Tailscale " + (if (n?.tailscaleUp == true) "up " + (n?.tailscaleIp ?: "") else "down") + " · v" + h.appVersion,
+        "Tailscale " + (if (n?.tailscaleUp == true) "up " + (n?.tailscaleIp ?: "") else "down") +
+            (t?.lastDownTs?.let { " · last down " + ageText(it, now) } ?: "") +
+            (t?.downCountLast24h?.takeIf { it > 0 }?.let { " · $it outage(s) in 24 h" } ?: "") +
+            " · v" + h.appVersion,
         style = MaterialTheme.typography.bodySmall,
+        color = if (n?.tailscaleUp == false) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
     )
     val owned = h.heaters.count { it.ownedByThisHub }
     val failing = h.heaters.count { it.consecutiveFailures > 0 }

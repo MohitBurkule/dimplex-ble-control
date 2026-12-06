@@ -1,5 +1,6 @@
 package com.mohit.dimplex.service
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -7,7 +8,12 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
@@ -20,6 +26,7 @@ import com.mohit.dimplex.app
 import com.mohit.dimplex.ble.RssiScanner
 import com.mohit.dimplex.hub.HubLog
 import com.mohit.dimplex.hub.HubServer
+import com.mohit.dimplex.hub.TailscaleFlip
 import com.mohit.dimplex.ui.MainActivity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -36,6 +43,9 @@ class TrackerService : LifecycleService() {
     private var hub: HubServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var tailscaleJob: Job? = null
+    private var rebindJob: Job? = null
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
     private var pollText = "Starting…"
     /** True while hub mode runs, so we only log real transitions. */
     private var hubWasOn = false
@@ -65,6 +75,7 @@ class TrackerService : LifecycleService() {
             }
         }
         startPolling()
+        registerNetworkWatch()
         syncHub()
     }
 
@@ -112,6 +123,7 @@ class TrackerService : LifecycleService() {
             // Ownership pass + 5-minute telemetry snapshots for the multi-hub view.
             app.hub.start(lifecycleScope)
             hub = HubServer(this, s.hubPort, s.hubToken).also { it.start(lifecycleScope) }
+            startTailscaleWatch()
             if (!hubWasOn) HubLog.info(HubLog.HUB, "hub mode on: ${s.hubName} (${s.hubId}) port ${s.hubPort}")
             hubWasOn = true
         } else if (hubWasOn) {
@@ -122,11 +134,102 @@ class TrackerService : LifecycleService() {
     }
 
     private fun stopHub() {
+        tailscaleJob?.cancel()
+        tailscaleJob = null
+        rebindJob?.cancel()
+        rebindJob = null
         hub?.stop()
         hub = null
         app.hub.stop()
         runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
         runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+    }
+
+    // ---- hub reachability --------------------------------------------------------------------
+
+    /**
+     * Every 30 s: Android can drop the Tailscale tunnel (Doze, VPN killed, Wi-Fi off), which makes the
+     * hub unreachable for every remote phone while polling and serving keep working locally. A flip is
+     * logged, written to the telemetry table at once and, when the tunnel went down, raised as a
+     * high-priority notification that opens the Tailscale app.
+     */
+    private fun startTailscaleWatch() {
+        if (tailscaleJob?.isActive == true) return
+        tailscaleJob = lifecycleScope.launch {
+            while (true) {
+                val flip = runCatching { app.hub.checkTailscale() }.getOrNull()
+                if (flip != null) notifyTailscale(flip)
+                delay(30_000L)
+            }
+        }
+    }
+
+    private fun notifyTailscale(flip: TailscaleFlip) {
+        val nm = getSystemService(NotificationManager::class.java)
+        if (flip.up) {
+            runCatching { nm.cancel(TAILSCALE_NOTIF_ID) }
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            HubLog.warn(HubLog.HUB, "tailscale alert not shown: notifications are not permitted")
+            return
+        }
+        createAlertChannel(this)
+        val tailscale = runCatching { packageManager.getLaunchIntentForPackage(TAILSCALE_PACKAGE) }.getOrNull()
+        val open = PendingIntent.getActivity(
+            this, 0, tailscale ?: Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+        )
+        val builder = NotificationCompat.Builder(this, ALERT_CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setContentTitle("Hub lost Tailscale — remote phones can't reach it")
+            .setContentText("Tap to open Tailscale and reconnect.")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(open)
+        if (tailscale != null) builder.addAction(0, "Open Tailscale", open)
+        runCatching { nm.notify(TAILSCALE_NOTIF_ID, builder.build()) }
+    }
+
+    /**
+     * The listening socket is bound to 0.0.0.0, but after Wi-Fi or the VPN came back the interfaces it
+     * answers on are different, and an accept error leaves the server dead until the service restarts.
+     * So a network change restarts the server if needed and always re-binds the socket.
+     */
+    private fun registerNetworkWatch() {
+        if (netCallback != null) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = interfacesChanged()
+            override fun onLost(network: Network) = interfacesChanged()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = interfacesChanged()
+        }
+        val onDefault = runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess
+        val onVpn = runCatching {
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_VPN).build(), cb,
+            )
+        }.isSuccess
+        if (onDefault || onVpn) netCallback = cb
+    }
+
+    private fun unregisterNetworkWatch() {
+        val cb = netCallback ?: return
+        netCallback = null
+        runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+    }
+
+    private fun interfacesChanged() {
+        if (!app.settings.hubEnabled) return
+        rebindJob?.cancel()
+        rebindJob = lifecycleScope.launch {
+            delay(2_000L)
+            val server = hub ?: return@launch
+            server.ensureRunning(lifecycleScope)
+            server.rebind()
+            HubLog.info(HubLog.HUB, "network changed: hub server re-bound on 0.0.0.0:${app.settings.hubPort}")
+        }
     }
 
     /** Keep Wi-Fi and the CPU alive while hub mode is on: the phone is the heater hub, screen off. */
@@ -158,6 +261,7 @@ class TrackerService : LifecycleService() {
 
     override fun onDestroy() {
         stopHub()
+        unregisterNetworkWatch()
         scanner.stop()
         super.onDestroy()
     }
@@ -165,12 +269,21 @@ class TrackerService : LifecycleService() {
     companion object {
         const val CHANNEL = "tracker"
         const val NOTIF_ID = 1
+        const val ALERT_CHANNEL = "hub_alerts"
+        const val TAILSCALE_NOTIF_ID = 2
+        const val TAILSCALE_PACKAGE = "com.tailscale.ipn"
         const val ACTION_REFRESH = "com.mohit.dimplex.service.REFRESH"
         const val ACTION_HUB = "com.mohit.dimplex.service.HUB"
 
         fun createChannel(ctx: Context) {
             ctx.getSystemService(NotificationManager::class.java)
                 .createNotificationChannel(NotificationChannel(CHANNEL, "Heater tracking", NotificationManager.IMPORTANCE_LOW))
+        }
+
+        /** High priority, so the "hub fell off Tailscale" warning is visible immediately. */
+        fun createAlertChannel(ctx: Context) {
+            ctx.getSystemService(NotificationManager::class.java)
+                .createNotificationChannel(NotificationChannel(ALERT_CHANNEL, "Hub alerts", NotificationManager.IMPORTANCE_HIGH))
         }
 
         fun start(ctx: Context, refresh: Boolean = false) {

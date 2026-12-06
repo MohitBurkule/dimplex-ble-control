@@ -83,7 +83,8 @@ fun DetailScreen(nav: NavController, id: String) {
     // The last command, so the Retry button on a failed one runs the same thing again.
     var lastCommand by remember(key) { mutableStateOf<suspend () -> Unit>({}) }
 
-    LaunchedEffect(key, hours, now / 60_000) {
+    // Reload when the range changes, every minute, and as soon as the hub is reachable again.
+    LaunchedEffect(key, hours, now / 60_000, conn.online) {
         try {
             points = source.history(key, hours)
             historyError = null
@@ -94,9 +95,9 @@ fun DetailScreen(nav: NavController, id: String) {
         }
     }
 
-    fun run(desc: String, block: suspend () -> Unit) = scope.launch {
+    fun run(desc: String, block: suspend () -> Unit) = ctx.app.appScope.launch {
         lastCommand = block
-        try { block() } catch (e: Exception) { Toast.makeText(ctx, "$desc failed: ${e.message}", Toast.LENGTH_LONG).show() }
+        try { block() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { Toast.makeText(ctx, "$desc failed: ${e.message}", Toast.LENGTH_LONG).show() }
     }
 
     Scaffold(topBar = {
@@ -114,6 +115,14 @@ fun DetailScreen(nav: NavController, id: String) {
                 ranges.forEach { (n, v) -> FilterChip(selected = hours == v, onClick = { hours = v }, label = { Text(n) }) }
             }
             historyError?.let { Text("History unavailable: $it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            // A remote hub can legitimately have almost nothing stored for this range: say so instead
+            // of drawing an empty chart that looks like a broken feature.
+            if (remote && historyError == null && points.size < 2) {
+                Text(
+                    "Only ${points.size} reading(s) stored on the hub in this range",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
 
             val temps = points.mapNotNull { it.room }
             Text(
@@ -183,6 +192,7 @@ fun DetailScreen(nav: NavController, id: String) {
                 label = view?.label ?: decoded,
                 remote = remote,
                 hubName = conn.hubName,
+                online = conn.online,
             )
         }
     }
@@ -193,12 +203,13 @@ fun DetailScreen(nav: NavController, id: String) {
  * locally the app's own events table, newest first, refreshed every 10 s.
  */
 @Composable
-private fun HeaterLogSection(app: DimplexApp, label: String, remote: Boolean, hubName: String?) {
+private fun HeaterLogSection(app: DimplexApp, label: String, remote: Boolean, hubName: String?, online: Boolean) {
     var entries by remember(label, remote) { mutableStateOf<List<EventDto>>(emptyList()) }
     var error by remember(label, remote) { mutableStateOf<String?>(null) }
     val fmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
 
-    LaunchedEffect(label, remote) {
+    // Restarts when the connection flips, so a hub that came back fills the log immediately.
+    LaunchedEffect(label, remote, online) {
         while (true) {
             try {
                 entries = if (remote) {

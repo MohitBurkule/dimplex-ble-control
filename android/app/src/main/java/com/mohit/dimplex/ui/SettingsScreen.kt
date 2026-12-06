@@ -124,7 +124,10 @@ fun SettingsScreen(nav: NavController) {
                     TrackerService.stop(ctx)
                     testResult = null
                 }
+                // Swap the data source now: remote starts polling (and refreshes at once), local stops.
                 ctx.app.startSource()
+                // Turning remote off restores local polling only if the service was left enabled.
+                if (!on && s.serviceEnabled) TrackerService.start(ctx)
             }
             OutlinedTextField(remoteUrl, { remoteUrl = it; s.remoteUrlRaw = it },
                 label = { Text("Hub address (100.x.y.z, name.tailnet.ts.net or http://host:port)") },
@@ -233,6 +236,7 @@ private fun HubStatusCard(t: HubDto?, hubId: String) {
     val w = t.wifi
     val n = t.network
     val m = t.memory
+    val ts = t.tailscale
     val lines = buildList {
         add("Battery ${b?.percent?.let { "$it%" } ?: "?"}" +
             (if (b?.charging == true) " · charging" else "") +
@@ -245,6 +249,7 @@ private fun HubStatusCard(t: HubDto?, hubId: String) {
             (w?.linkMbps?.let { " · $it Mbit/s" } ?: "") +
             (w?.ip?.let { " · $it" } ?: ""))
         add("Tailscale " + (if (n?.tailscaleUp == true) "up ${n?.tailscaleIp ?: ""}" else "down") +
+            (ts?.downCountLast24h?.takeIf { it > 0 }?.let { " · $it outage(s) in 24 h" } ?: "") +
             " · v${t.appVersion} · up ${t.uptimeSec / 60} min · RAM ${m?.freeMb ?: "?"}/${m?.totalMb ?: "?"} MB")
         add("Hub ${t.hubName} · ${t.hubId.take(8)}${if (t.hubId == hubId) " (this phone)" else ""} · bluetooth ${if (t.bluetooth?.enabled == true) "on" else "off"}")
         for (h in t.heaters) {

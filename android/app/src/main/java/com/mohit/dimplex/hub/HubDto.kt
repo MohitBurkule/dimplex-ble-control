@@ -84,6 +84,21 @@ data class NetworkDto(
 @Serializable
 data class BluetoothDto(val enabled: Boolean = false)
 
+/**
+ * Tailscale tunnel of the hub, plus its recent outages so a remote phone can tell "hub down" from
+ * "hub unreachable because its VPN is down". Filled from the telemetry table in [HubRuntime].
+ */
+@Serializable
+data class TailscaleDto(
+    val up: Boolean = false,
+    /** Epoch ms of the last sample that saw the tunnel up. */
+    val lastUpTs: Long? = null,
+    /** Epoch ms of the last sample that saw the tunnel down. */
+    val lastDownTs: Long? = null,
+    /** How many times the tunnel went down in the last 24 hours. */
+    val downCountLast24h: Int = 0,
+)
+
 /** Per-heater link health this hub knows about (counters reset when the process restarts). */
 @Serializable
 data class HubHeaterDto(
@@ -115,6 +130,8 @@ data class HubDto(
     val bluetooth: BluetoothDto? = null,
     val heaters: List<HubHeaterDto> = emptyList(),
     val memory: MemoryDto? = null,
+    /** Tunnel state and recent outages; new in hub mode 0.2.x, so peers may omit it. */
+    val tailscale: TailscaleDto? = null,
     val serverTime: Long = 0,
 )
 
