@@ -9,3 +9,8 @@ android/app/build/
 android/local.properties
 *.apk
 *.keystore
+
+# harness artefacts: run output, the harness venv, emulator/logcat scratch
+harness/out/
+harness/.venv/
+harness/requirements.txt.lock
