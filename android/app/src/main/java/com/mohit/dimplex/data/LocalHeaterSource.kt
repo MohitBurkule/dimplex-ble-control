@@ -169,5 +169,11 @@ class LocalHeaterSource(private val app: DimplexApp) : HeaterSource {
         }
     }
 
+    // Observability for the harness dump: the observe loop and the commands on screen.
+    fun debugJobs(): Map<String, Any?> = mapOf(
+        "observe" to (job?.isActive == true),
+        "commands" to _commands.value.mapValues { it.value.stage },
+    )
+
     private fun heater(key: String) = app.heaters.byId(key) ?: app.heaters.byLabel(key)
 }

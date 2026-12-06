@@ -1,6 +1,7 @@
 package com.mohit.dimplex.hub
 
 import android.util.Log
+import com.mohit.dimplex.trace.Trace
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -45,6 +46,7 @@ object PeerClient {
         timeoutMs: Int,
     ): Reply? {
         var conn: HttpURLConnection? = null
+        val started = System.nanoTime()
         return try {
             val c = URL(baseUrl.trimEnd('/') + path).openConnection() as HttpURLConnection
             conn = c
@@ -62,9 +64,22 @@ object PeerClient {
             }
             val status = c.responseCode
             val stream: InputStream? = if (status in 200..299) c.inputStream else c.errorStream
-            Reply(status, stream?.bufferedReader()?.use { it.readText() } ?: "")
+            val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            if (Trace.enabled) {
+                Trace.event(
+                    "http.out", "method" to method, "path" to path, "url" to baseUrl, "status" to status,
+                    "ms" to Trace.millis(started), "bytes" to body.length, "peer" to true,
+                )
+            }
+            Reply(status, body)
         } catch (e: Exception) {
             Log.w(HubServer.TAG, "peer $method $baseUrl$path failed: ${e.message}")
+            if (Trace.enabled) {
+                Trace.event(
+                    "http.out", "method" to method, "path" to path, "url" to baseUrl,
+                    "ms" to Trace.millis(started), "err" to Trace.describe(e), "peer" to true,
+                )
+            }
             null
         } finally {
             runCatching { conn?.disconnect() }

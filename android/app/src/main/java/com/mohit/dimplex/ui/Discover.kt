@@ -1,7 +1,6 @@
 package com.mohit.dimplex.ui
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
@@ -47,7 +46,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import com.mohit.dimplex.app
-import com.mohit.dimplex.ble.Pairing
+import com.mohit.dimplex.ble.radio.RadioProvider
 import com.mohit.dimplex.data.HeaterConfig
 import kotlinx.coroutines.launch
 
@@ -114,8 +113,7 @@ fun DiscoverScreen(nav: NavController) {
                         message = null
                         for (f in order) {
                             busy = "Trying ${f.name} (${f.rssi} dBm)…"
-                            val dev: BluetoothDevice = adapter!!.getRemoteDevice(f.address)
-                            if (Pairing.ensureBonded(ctx, dev, f.name, pin, attempts = 2)) {
+                            if (RadioProvider.radio.ensureBonded(f.address, f.name, pin)) {
                                 pairedPin = pin; naming = f; busy = null; pin = ""; return@launch
                             }
                         }

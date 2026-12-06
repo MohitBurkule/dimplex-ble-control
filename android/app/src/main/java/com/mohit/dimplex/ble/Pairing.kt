@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.mohit.dimplex.trace.Trace
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
@@ -56,7 +57,11 @@ object Pairing {
         attempts: Int = 4,
         totalBudgetMs: Long = 60_000,
     ): Boolean {
-        if (isBonded(device)) return true
+        if (isBonded(device)) {
+            Trace.event("pairing", "addr" to device.address, "label" to label, "state" to "already-bonded")
+            return true
+        }
+        Trace.event("pairing.start", "addr" to device.address, "label" to label)
         var done = CompletableDeferred<Boolean>()
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
@@ -106,13 +111,19 @@ object Pairing {
                 }
                 val started = createBondLe(device)
                 Log.i(TAG, "$label: createBond attempt $attempt started=$started")
+                Trace.event("pairing.attempt", "addr" to device.address, "label" to label, "attempt" to attempt, "started" to started)
                 val wait = minOf(PER_ATTEMPT_TIMEOUT_MS, left)
                 val ok = if (started) withTimeoutOrNull(wait) { done.await() } ?: isBonded(device) else false
-                if (ok) return true
+                if (ok) {
+                    Trace.event("pairing.ok", "addr" to device.address, "label" to label, "attempt" to attempt)
+                    return true
+                }
                 done = CompletableDeferred()
                 kotlinx.coroutines.delay(2000L * attempt)
             }
-            isBonded(device)
+            val finalState = isBonded(device)
+            Trace.event("pairing.failed", "addr" to device.address, "label" to label, "bonded" to finalState)
+            finalState
         } finally {
             runCatching { ctx.unregisterReceiver(receiver) }
             pinPrompt.value = null

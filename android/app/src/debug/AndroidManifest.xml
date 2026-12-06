@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Debug-only manifest overlay: exports the harness control receiver so the driver can talk to it with
+  `adb shell am broadcast`. This file is merged into debug builds only, so a release APK has neither
+  the receiver nor the classes behind it.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <application>
+        <receiver
+            android:name="com.mohit.dimplex.debug.DebugReceiver"
+            android:exported="true"
+            tools:ignore="ExportedReceiver">
+            <intent-filter>
+                <action android:name="com.mohit.dimplex.DEBUG" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

@@ -5,6 +5,7 @@ import android.util.Log
 import com.mohit.dimplex.app
 import com.mohit.dimplex.data.HeaterConfig
 import com.mohit.dimplex.data.TelemetrySample
+import com.mohit.dimplex.trace.Trace
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -111,15 +112,25 @@ class HubRuntime(context: Context) {
         if (loops?.isActive == true) return
         loops = scope.launch(Dispatchers.IO) {
             launch {
-                while (isActive) {
-                    runCatching { refreshOwnership() }.onFailure { Log.w(HubServer.TAG, "ownership: ${it.message}") }
-                    delay(2 * 60_000L)
+                Trace.span("loop.ownership") {
+                    while (isActive) {
+                        runCatching { refreshOwnership() }.onFailure {
+                            Log.w(HubServer.TAG, "ownership: ${it.message}")
+                            Trace.event("loop.ownership.error", "err" to it.message)
+                        }
+                        delay(2 * 60_000L)
+                    }
                 }
             }
             launch {
-                while (isActive) {
-                    runCatching { snapshotTelemetry() }.onFailure { Log.w(HubServer.TAG, "telemetry: ${it.message}") }
-                    delay(5 * 60_000L)
+                Trace.span("loop.telemetry") {
+                    while (isActive) {
+                        runCatching { snapshotTelemetry() }.onFailure {
+                            Log.w(HubServer.TAG, "telemetry: ${it.message}")
+                            Trace.event("loop.telemetry.error", "err" to it.message)
+                        }
+                        delay(5 * 60_000L)
+                    }
                 }
             }
         }
@@ -328,6 +339,7 @@ class HubRuntime(context: Context) {
      */
     suspend fun checkTailscale(): TailscaleFlip? = withContext(Dispatchers.IO) {
         val up = Telemetry.network().tailscaleUp
+        Trace.state("tailscale.up", up)
         val flip = synchronized(tailscaleLock) {
             val previous = tailscaleWasUp
             tailscaleWasUp = up
@@ -417,12 +429,15 @@ class HubRuntime(context: Context) {
             }
         }
         if (out.isNotEmpty()) lastPeerOkMs = System.currentTimeMillis()
+        Trace.event("peer.hubs", "configured" to urls.size, "reachable" to out.size, "forced" to force)
         return out
     }
 
     // ---- ownership ---------------------------------------------------------------------------
 
     suspend fun refreshOwnership() = withContext(Dispatchers.IO) {
+        val evalStart = System.nanoTime()
+        Trace.event("owner.eval.start", "heaters" to app.heaters.list.value.size, "peers" to settings.peerUrls().size)
         val heaters = app.heaters.list.value
         val now = System.currentTimeMillis()
         val local = localRssi(now)
@@ -457,7 +472,20 @@ class HubRuntime(context: Context) {
         }
         val changed = owners.keys != next.keys ||
             next.any { (key, owner) -> owners[key]?.hubId != owner.hubId }
+        if (Trace.enabled) {
+            Trace.event(
+                "owner.eval",
+                "heaters" to heaters.size,
+                "peersReachable" to peers.size,
+                "stale" to stale,
+                "overrides" to overrides.size,
+                "owners" to next.entries.joinToString(",") { (k, o) -> k + "=" + o.hubName },
+                "changed" to changed,
+                "ms" to Trace.millis(evalStart),
+            )
+        }
         owners = next
+        Trace.state("hub.owners", next.entries.sortedBy { it.key }.joinToString(",") { (k, o) -> k + "=" + o.hubName })
         // A heater that changed hands is retried at once on the new owner instead of waiting out a
         // failure backoff that belonged to the old one.
         if (changed) clearAllBackoff("ownership changed")
@@ -505,6 +533,7 @@ class HubRuntime(context: Context) {
      * this request: two hubs that disagree about ownership must not bounce the request forever.
      */
     suspend fun mergedStatus(proxyOk: Boolean = true): StatusDto = withContext(Dispatchers.IO) {
+        val mergeStart = System.nanoTime()
         val nowMs = System.currentTimeMillis()
         val local = thisHub()
         val views = HashMap<String, StatusView>()
@@ -539,6 +568,13 @@ class HubRuntime(context: Context) {
                     stale = true,
                 )
             }
+        }
+        if (Trace.enabled) {
+            Trace.event(
+                "mergedStatus", "proxyOk" to proxyOk, "heaters" to out.size,
+                "proxied" to out.count { it.ownerHubId != null && it.ownerHubId != settings.hubId },
+                "stale" to out.count { it.stale == true }, "ms" to Trace.millis(mergeStart),
+            )
         }
         StatusDto(hub = settings.hubName, interval = settings.pollSeconds, heaters = out)
     }
@@ -591,6 +627,7 @@ class HubRuntime(context: Context) {
     suspend fun forwardCommand(owner: Owner, label: String, what: String, body: String): Forwarded? = withContext(Dispatchers.IO) {
         val url = owner.url ?: return@withContext null
         val path = "/api/heater/" + URLEncoder.encode(label.trim(), "UTF-8").replace("+", "%20") + "/" + what
+        Trace.event("forwardCommand", "owner" to owner.hubName, "label" to label, "what" to what, "url" to url)
         val reply = PeerClient.post(url, path, settings.hubToken, body)
         val dto = reply?.takeIf { it.ok }?.let { r ->
             runCatching { peerJson.decodeFromString(CommandDto.serializer(), r.body) }.getOrNull()
@@ -610,6 +647,59 @@ class HubRuntime(context: Context) {
         reply?.takeIf { it.ok }?.let { r ->
             runCatching { peerJson.decodeFromString(CommandDto.serializer(), r.body) }.getOrNull()
         }
+    }
+
+    // Read-only view of the coordination state, for the harness dump.
+    suspend fun debugSnapshot(): Map<String, Any?> = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val peerCacheView: Map<String, Any?> = peerCache.entries.associate { (url, v) ->
+            url to mapOf<String, Any?>("ageMs" to (now - v.first), "hubName" to v.second.hubName, "hubId" to v.second.hubId)
+        }
+        val healthView: Map<String, Any?> = health.entries.associate { (id, h) ->
+            val key = app.heaters.byId(id)?.label ?: id
+            key to synchronized(h) {
+                mapOf<String, Any?>(
+                    "lastPollTs" to h.lastPollTs,
+                    "lastOkTs" to h.lastOkTs,
+                    "lastErrorTs" to h.lastErrorTs,
+                    "lastError" to h.lastError,
+                    "consecutiveFailures" to h.consecutiveFailures,
+                    "okCount" to h.okCount,
+                    "failCount" to h.failCount,
+                )
+            }
+        }
+        mapOf<String, Any?>(
+            "thisHub" to mapOf("hubId" to settings.hubId, "hubName" to settings.hubName),
+            "owners" to owners.entries.associate { (k, o) -> k to mapOf("hubId" to o.hubId, "hubName" to o.hubName, "url" to o.url) },
+            "peerUrls" to settings.peerUrls(),
+            "peerCache" to peerCacheView,
+            "statusCache" to statusCache.entries.associate { (url, v) -> url to (now - v.first) },
+            "lastPeerOkMs" to lastPeerOkMs,
+            "peersWereReachable" to peersWereReachable,
+            "backoff" to app.heaters.list.value.associate { h ->
+                h.label to (nextTry[h.id]?.let { maxOf(0L, it - now) } ?: 0L)
+            },
+            "poll" to mapOf(
+                "intervalSec" to settings.pollSeconds,
+                "lastCycleTs" to lastCycleTs,
+                "nextCycleTs" to nextCycleTs,
+                "lastCycleOk" to lastCycleOk,
+                "lastCycleFailed" to lastCycleFailed,
+                "loopAliveTs" to loopAliveTs,
+                "stalls" to stalls,
+                "stallAfterMs" to stallAfterMs(),
+            ),
+            "tailscale" to mapOf(
+                "wasUp" to tailscaleWasUp,
+                "upTs" to tailscaleUpTs,
+                "downTs" to tailscaleDownTs,
+                "status" to runCatching { tailscaleStatus() }.getOrNull(),
+            ),
+            "health" to healthView,
+            "loopsActive" to (loops?.isActive == true),
+            "uptimeSec" to (now - bootMs) / 1000,
+        )
     }
 
     companion object {

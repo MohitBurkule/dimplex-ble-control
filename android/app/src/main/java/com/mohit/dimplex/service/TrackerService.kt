@@ -27,6 +27,7 @@ import com.mohit.dimplex.ble.RssiScanner
 import com.mohit.dimplex.hub.HubLog
 import com.mohit.dimplex.hub.HubServer
 import com.mohit.dimplex.hub.TailscaleFlip
+import com.mohit.dimplex.trace.Trace
 import com.mohit.dimplex.ui.MainActivity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -58,19 +59,22 @@ class TrackerService : LifecycleService() {
             this, NOTIF_ID, notification(),
             if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0,
         )
-        scanner = RssiScanner(this, app.db, lifecycleScope)
+        instance = this
+        scanner = RssiScanner(app.db, lifecycleScope)
         lifecycleScope.launch {
             app.heaters.list.collectLatest { list ->
                 if (app.settings.scanEnabled && !remoteMode) scanner.start(list.map { it.address }.toSet()) else scanner.stop()
             }
         }
         lifecycleScope.launch {
+            Trace.span("loop.prune") {
             while (true) {
                 val week = System.currentTimeMillis() - 30L * 24 * 3600 * 1000
                 app.db.readings().prune(week); app.db.rssi().prune(week)
                 app.db.events().prune(week); app.db.telemetry().prune(week)
                 HubLog.info(HubLog.HUB, "pruned readings, rssi, events and telemetry older than 30 days")
                 delay(6 * 3600 * 1000L)
+            }
             }
         }
         startPolling()
@@ -90,6 +94,7 @@ class TrackerService : LifecycleService() {
     private fun startPolling() {
         pollJob?.cancel()
         pollJob = lifecycleScope.launch {
+            Trace.span("loop.poll", "interval" to app.settings.pollSeconds) {
             while (true) {
                 if (remoteMode) {
                     update("remote hub mode · local polling off")
@@ -98,6 +103,7 @@ class TrackerService : LifecycleService() {
                 }
                 app.hub.markLoopAlive()
                 val started = System.currentTimeMillis()
+                Trace.event("poll.cycle.start", "heaters" to app.heaters.list.value.size)
                 val hubMode = app.settings.hubEnabled
                 var polled = 0
                 var ok = 0
@@ -107,9 +113,18 @@ class TrackerService : LifecycleService() {
                 for (h in app.heaters.list.value) {
                     val now = System.currentTimeMillis()
                     // A heater that failed recently is retried soon: 3 min at most in hub mode.
-                    if (app.hub.backoffUntil(h.id) > now) { skippedBackoff++; continue }
+                    val backoffUntil = app.hub.backoffUntil(h.id)
+                    if (backoffUntil > now) {
+                        skippedBackoff++
+                        Trace.event("poll.skip", "heater" to h.label, "why" to "backoff", "leftMs" to (backoffUntil - now))
+                        continue
+                    }
                     // A heater accepts one connection: only the owning hub may poll it.
-                    if (hubMode && !app.hub.isOwner(h.label)) { skippedOwner++; continue }
+                    if (hubMode && !app.hub.isOwner(h.label)) {
+                        skippedOwner++
+                        Trace.event("poll.skip", "heater" to h.label, "why" to "not-owner")
+                        continue
+                    }
                     polled++
                     app.hub.markPollStart(h)
                     val error = app.controller.pollTimed(h)
@@ -119,11 +134,18 @@ class TrackerService : LifecycleService() {
                     } else {
                         failedLabels += h.label to error
                         val f = app.controller.status.value[h.id]?.failures ?: 1
-                        app.hub.setBackoff(h.id, System.currentTimeMillis() + backoffMs(f, hubMode))
+                        val wait = backoffMs(f, hubMode)
+                        app.hub.setBackoff(h.id, System.currentTimeMillis() + wait)
+                        Trace.event("poll.backoff", "heater" to h.label, "failures" to f, "ms" to wait, "err" to error)
                     }
                 }
                 val failed = failedLabels.size
                 val took = (System.currentTimeMillis() - started) / 1000
+                Trace.event(
+                    "poll.cycle", "polled" to polled, "ok" to ok, "failed" to failed,
+                    "skippedBackoff" to skippedBackoff, "skippedOwner" to skippedOwner,
+                    "ms" to (System.currentTimeMillis() - started),
+                )
                 HubLog.info(
                     HubLog.HUB,
                     "poll cycle: $polled polled, $ok ok, $failed failed, " +
@@ -140,6 +162,7 @@ class TrackerService : LifecycleService() {
                         if (errs > 0) " · $errs failing" else "",
                 )
                 delay(intervalMs)
+            }
             }
         }
     }
@@ -160,6 +183,7 @@ class TrackerService : LifecycleService() {
      * never force-unlocked, so a late BLE callback cannot race a second connection.
      */
     private fun restartPolling(reason: String) {
+        Trace.event("watchdog.restart", "reason" to reason)
         app.hub.markStall()
         HubLog.error(HubLog.HUB, "poll loop stalled, restarting ($reason)")
         pollJob?.cancel()
@@ -171,14 +195,17 @@ class TrackerService : LifecycleService() {
     private fun startPollWatchdog() {
         if (watchdogJob?.isActive == true) return
         watchdogJob = lifecycleScope.launch {
+            Trace.span("loop.watchdog") {
             while (true) {
                 delay(60_000L)
                 if (remoteMode || !app.settings.hubEnabled) continue
                 val alive = app.hub.loopAliveTs
                 val age = if (alive <= 0L) 0L else System.currentTimeMillis() - alive
                 val limit = app.hub.stallAfterMs()
+                Trace.event("watchdog", "loopAliveTs" to alive, "ageMs" to age, "limitMs" to limit)
                 if (alive <= 0L) app.hub.markLoopAlive()
                 else if (age > limit) restartPolling("no cycle for ${age / 1000}s, limit ${limit / 1000}s")
+            }
             }
         }
     }
@@ -228,10 +255,13 @@ class TrackerService : LifecycleService() {
     private fun startTailscaleWatch() {
         if (tailscaleJob?.isActive == true) return
         tailscaleJob = lifecycleScope.launch {
+            Trace.span("loop.tailscale") {
             while (true) {
                 val flip = runCatching { app.hub.checkTailscale() }.getOrNull()
+                Trace.event("watchdog.tailscale", "flip" to flip?.up)
                 if (flip != null) notifyTailscale(flip)
                 delay(30_000L)
+            }
             }
         }
     }
@@ -274,12 +304,19 @@ class TrackerService : LifecycleService() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                Trace.event("net.callback", "what" to "available", "network" to network.toString())
                 // Back online: give every heater a fresh chance instead of waiting out a backoff.
                 app.hub.clearAllBackoff("network available")
                 interfacesChanged()
             }
-            override fun onLost(network: Network) = interfacesChanged()
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = interfacesChanged()
+            override fun onLost(network: Network): Unit {
+                Trace.event("net.callback", "what" to "lost", "network" to network.toString())
+                interfacesChanged()
+            }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                Trace.event("net.callback", "what" to "capabilities", "vpn" to caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
+                interfacesChanged()
+            }
         }
         val onDefault = runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess
         val onVpn = runCatching {
@@ -336,13 +373,32 @@ class TrackerService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         stopHub()
         unregisterNetworkWatch()
         scanner.stop()
         super.onDestroy()
     }
 
+    // Observability for the harness dump: which long-lived loops are alive right now.
+    fun debugJobs(): Map<String, Any?> = mapOf(
+        "poll" to (pollJob?.isActive == true),
+        "watchdog" to (watchdogJob?.isActive == true),
+        "tailscale" to (tailscaleJob?.isActive == true),
+        "rebind" to (rebindJob?.isActive == true),
+        "hubServer" to (hub != null),
+        "scanner" to scanner.running,
+        "remoteMode" to remoteMode,
+        "hubWasOn" to hubWasOn,
+        "pollText" to pollText,
+        "netCallback" to (netCallback != null),
+    )
+
     companion object {
+        // Last started instance, for the harness dump (null when the service is not running).
+        @Volatile
+        var instance: TrackerService? = null
+
         const val CHANNEL = "tracker"
         const val NOTIF_ID = 1
         const val ALERT_CHANNEL = "hub_alerts"

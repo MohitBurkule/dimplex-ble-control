@@ -1,5 +1,6 @@
 package com.mohit.dimplex.hub
 
+import com.mohit.dimplex.trace.Trace
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 
@@ -103,6 +104,7 @@ object CommandTracker {
             fresh
         }
         HubLog.info(HubLog.COMMAND, "$heater: $action · $RECEIVED", heater)
+        Trace.event("cmd.stage", "cmd" to id, "heater" to heater, "stage" to RECEIVED, "action" to action)
         return id
     }
 
@@ -116,6 +118,7 @@ object CommandTracker {
             e
         }
         HubLog.info(HubLog.COMMAND, "${entry.heater}: ${entry.action} · $stage", entry.heater)
+        Trace.event("cmd.stage", "cmd" to id, "heater" to entry.heater, "stage" to stage)
     }
 
     /** Terminally done; [reading] is the read-back the client adopts. */
@@ -140,6 +143,7 @@ object CommandTracker {
         } else {
             HubLog.info(HubLog.COMMAND, "${entry.heater}: ${entry.action} · done", entry.heater)
         }
+        Trace.event("cmd.stage", "cmd" to id, "heater" to entry.heater, "stage" to stage, "err" to error)
     }
 
     fun get(id: String): CommandDto? = synchronized(lock) { entries[id]?.snapshot() }

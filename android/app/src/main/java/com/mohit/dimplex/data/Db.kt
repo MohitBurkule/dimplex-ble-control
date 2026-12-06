@@ -101,6 +101,9 @@ interface ReadingDao {
 
     @Query("DELETE FROM readings WHERE ts < :before")
     suspend fun prune(before: Long)
+
+    @Query("SELECT COUNT(*) FROM readings")
+    suspend fun count(): Int
 }
 
 @Dao
@@ -130,6 +133,9 @@ interface RssiDao {
 
     @Query("DELETE FROM rssi WHERE ts < :before")
     suspend fun prune(before: Long)
+
+    @Query("SELECT COUNT(*) FROM rssi")
+    suspend fun count(): Int
 
     /**
      * Strongest recent advertisement RSSI per heater. Heaters stop advertising while connected, so a
@@ -169,6 +175,9 @@ interface EventDao {
 
     @Query("DELETE FROM events WHERE ts < :before")
     suspend fun prune(before: Long)
+
+    @Query("SELECT COUNT(*) FROM events")
+    suspend fun count(): Int
 }
 
 @Dao
@@ -183,6 +192,9 @@ interface TelemetryDao {
 
     @Query("DELETE FROM telemetry WHERE ts < :before")
     suspend fun prune(before: Long)
+
+    @Query("SELECT COUNT(*) FROM telemetry")
+    suspend fun count(): Int
 }
 
 @Database(

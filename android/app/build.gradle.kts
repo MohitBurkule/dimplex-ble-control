@@ -33,6 +33,8 @@ android {
     }
     buildFeatures {
         compose = true
+        // BuildConfig.DEBUG guards the harness health endpoint and the debug-source reflection hook.
+        buildConfig = true
     }
 }
 

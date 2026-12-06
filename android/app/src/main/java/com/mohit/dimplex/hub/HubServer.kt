@@ -2,9 +2,11 @@ package com.mohit.dimplex.hub
 
 import android.content.Context
 import android.util.Log
+import com.mohit.dimplex.BuildConfig
 import com.mohit.dimplex.app
 import com.mohit.dimplex.ble.Dimplex
 import com.mohit.dimplex.data.HeaterConfig
+import com.mohit.dimplex.trace.Trace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -150,7 +152,9 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
                 s.soTimeout = 20_000
                 val req = readRequest(s.getInputStream()) ?: return@use
                 val res = try {
-                    routeNow(req, remote)
+                    Trace.span("http.in", "method" to req.method, "path" to req.path, "from" to remote) {
+                        routeNow(req, remote)
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -159,6 +163,12 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
                     text(500, "internal error: ${e.message}")
                 }
                 writeResponse(s.getOutputStream(), res)
+                if (Trace.enabled) {
+                    Trace.event(
+                        "http.out", "method" to req.method, "path" to req.path, "status" to res.status,
+                        "ms" to (System.currentTimeMillis() - started), "bytes" to res.body.size, "from" to remote,
+                    )
+                }
                 HubLog.info(
                     HubLog.HTTP,
                     "${req.method} ${req.path} -> ${res.status} ${System.currentTimeMillis() - started}ms from $remote",
@@ -234,6 +244,9 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
             r.method == "GET" && r.path == "/api/commands" -> commands(r.query)
             r.method == "GET" && r.path.startsWith("/api/commands/") -> command(decode(r.path.removePrefix("/api/commands/")))
             r.method == "POST" && r.path.startsWith("/api/heater/") -> act(r, remote)
+            // Harness health probe: present in debug builds only, 404 in a release build.
+            r.method == "GET" && r.path == "/debug/health" && BuildConfig.DEBUG ->
+                jsonResponse(HarnessHealth.json(app))
             else -> text(404, "not found")
         }
     }

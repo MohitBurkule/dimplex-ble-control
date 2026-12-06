@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.mohit.dimplex.hub.HistoryDto
+import com.mohit.dimplex.trace.Trace
 
 /**
  * One cached history point as it lives in the cache file. [ts] is unix seconds, exactly like
@@ -62,6 +63,7 @@ class RemoteCache(context: Context) : SQLiteOpenHelper(context.applicationContex
     /** INSERT OR REPLACE one heater's points; [points] may be empty. */
     fun upsert(heater: String, points: List<CachePoint>) {
         if (points.isEmpty() || heater.isBlank()) return
+        Trace.event("cache.write", "heater" to heater, "rows" to points.size)
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -87,6 +89,7 @@ class RemoteCache(context: Context) : SQLiteOpenHelper(context.applicationContex
     /** Cached points of one heater from [sinceSec] (unix seconds), oldest first. */
     fun range(heater: String, sinceSec: Long): List<CachePoint> {
         val out = mutableListOf<CachePoint>()
+        val started = System.nanoTime()
         runCatching {
             readableDatabase.rawQuery(
                 "SELECT ts, room, target, mode, heating, rssi, hubId FROM $TABLE " +
@@ -105,6 +108,9 @@ class RemoteCache(context: Context) : SQLiteOpenHelper(context.applicationContex
                     )
                 }
             }
+        }
+        if (Trace.enabled) {
+            Trace.event("cache.read", "heater" to heater, "rows" to out.size, "ms" to Trace.millis(started))
         }
         return out
     }
@@ -159,6 +165,7 @@ class RemoteCache(context: Context) : SQLiteOpenHelper(context.applicationContex
 
     /** Forget everything (debugging, or a different hub address). */
     fun clear() {
+        Trace.event("cache.clear", "db" to DB_NAME)
         runCatching { writableDatabase.delete(TABLE, null, null) }
     }
 

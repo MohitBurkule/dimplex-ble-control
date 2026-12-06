@@ -61,6 +61,12 @@ class HeaterStore(context: Context) {
 
     fun delete(id: String) = save(_list.value.filterNot { it.id == id })
 
+    // Debug harness only: replace the whole fleet at once.
+    fun replaceAll(heaters: List<HeaterConfig>) = save(heaters.map { validate(it) })
+
+    // Debug harness only: forget every heater.
+    fun clear() = save(emptyList())
+
     companion object {
         private val MAC = Regex("^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
         fun validate(h: HeaterConfig): HeaterConfig {

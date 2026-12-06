@@ -16,6 +16,7 @@ import com.mohit.dimplex.hub.HubsDto
 import com.mohit.dimplex.hub.ReadingDto
 import com.mohit.dimplex.hub.StatusDto
 import com.mohit.dimplex.hub.peerJson
+import com.mohit.dimplex.trace.Trace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -164,9 +165,21 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
         if (netCallback != null) return
         val cm = runCatching { ctx.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = scheduleRefresh()
-            override fun onLost(network: Network) = scheduleRefresh()
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = scheduleRefresh()
+            override fun onAvailable(network: Network) {
+                Trace.event("net.callback", "what" to "available", "src" to "remote", "network" to network.toString())
+                scheduleRefresh()
+            }
+            override fun onLost(network: Network) {
+                Trace.event("net.callback", "what" to "lost", "src" to "remote", "network" to network.toString())
+                scheduleRefresh()
+            }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                Trace.event(
+                    "net.callback", "what" to "capabilities", "src" to "remote",
+                    "vpn" to caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                )
+                scheduleRefresh()
+            }
         }
         val onDefault = runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess
         val onVpn = runCatching {
@@ -184,18 +197,19 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
     }
 
     /** One GET /api/status; on failure the previous heaters stay, flagged stale. */
-    suspend fun refreshStatus() {
+    suspend fun refreshStatus() = Trace.span("remote.poll", "url" to settings.remoteBaseUrl()) {
         pollLock.withLock {
             val base = settings.remoteBaseUrl()
             if (base.isEmpty()) {
                 fail("No hub address configured")
-                return
+                return@withLock
             }
             try {
                 val dto = withContext(Dispatchers.IO) {
                     peerJson.decodeFromString(StatusDto.serializer(), get(base, "/api/status", settings.remoteToken))
                 }
                 _heaters.value = dto.heaters.map { view(it) }
+                publishHeaters()
                 succeed(dto)
                 // Every live reading also goes into the cache, so a later outage still has the newest
                 // points (the primary key on (heater, ts, hubId) de-duplicates repeats).
@@ -212,6 +226,7 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
     suspend fun refreshHubs() {
         val base = settings.remoteBaseUrl()
         if (base.isEmpty()) return
+        Trace.event("remote.hubs.poll", "url" to base)
         try {
             _hubs.value = withContext(Dispatchers.IO) {
                 peerJson.decodeFromString(HubsDto.serializer(), get(base, "/api/hubs", settings.remoteToken)).hubs
@@ -307,6 +322,7 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
 
     /** GET /api/history for one heater; the rows are already unix seconds. */
     private fun fetchHistory(key: String, hours: Int): List<CachePoint> {
+        Trace.event("remote.history", "heater" to key, "hours" to hours)
         val path = "/api/history?heater=" + URLEncoder.encode(key, "UTF-8").replace("+", "%20") +
             "&hours=" + hours.coerceAtMost(MAX_HISTORY_HOURS)
         val body = get(settings.remoteBaseUrl(), path, settings.remoteToken, HISTORY_TIMEOUT_MS)
@@ -383,6 +399,7 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
      * 48 h when consecutive points are more than 30 min apart.
      */
     private suspend fun backfill() = withContext(Dispatchers.IO) {
+        val backfillStart = System.nanoTime()
         val labels = _heaters.value.map { it.key }.distinct()
         if (labels.isEmpty()) return@withContext
         var refreshed = 0
@@ -414,6 +431,10 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
             HubLog.HUB,
             "history backfill: $refreshed of ${labels.size} heater(s) refreshed, $failed unreachable",
         )
+        Trace.event(
+            "remote.backfill", "heaters" to labels.size, "refreshed" to refreshed,
+            "failed" to failed, "ms" to Trace.millis(backfillStart),
+        )
     }
 
     /** Hours to request so the range reaches the newest point and the oldest interior hole. */
@@ -430,6 +451,7 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
      * A hub that still answers with the final status (older version) is understood as well.
      */
     private suspend fun command(key: String, what: String, body: String) = withContext(Dispatchers.IO) {
+        Trace.event("remote.command", "heater" to key, "what" to what, "body" to body)
         val base = settings.remoteBaseUrl()
         val path = "/api/heater/" + URLEncoder.encode(key, "UTF-8").replace("+", "%20") + "/" + what
         val reply = request(base, "POST", path, body, settings.remoteToken)
@@ -440,6 +462,7 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
             return@withContext
         }
         _commands.update { it + (key to commandUi(dto)) }
+        publishCommands()
         awaitCommand(base, key, dto.commandId)
     }
 
@@ -455,11 +478,13 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
             }.getOrNull()
             if (dto != null) {
                 _commands.update { it + (key to commandUi(dto)) }
+                publishCommands()
                 if (dto.done) {
                     // Adopt the read-back the hub saw; fall back to a full status refresh.
                     val reading = dto.reading
                     if (reading != null) adoptReading(key, reading) else refreshStatus()
                     _commands.update { it - key }
+                    publishCommands()
                     return
                 }
                 if (dto.failed) return
@@ -501,6 +526,36 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
         succeed(dto)
     }
 
+    private fun publishConnection() {
+        val c = _connection.value
+        Trace.state(
+            "remote.connection",
+            "online=" + c.online + " err=" + c.lastError + " hub=" + c.hubName +
+                " offlineSince=" + c.offlineSince + " reconnectedAt=" + c.reconnectedAt +
+                " interval=" + c.pollIntervalSec,
+        )
+    }
+
+    private fun publishCommands() {
+        val m = _commands.value
+        Trace.state(
+            "remote.commands",
+            if (m.isEmpty()) "empty" else m.entries.joinToString("|") { (k, c) ->
+                k + ":" + c.stage + if (c.failed) "(failed)" else ""
+            },
+        )
+    }
+
+    private fun publishHeaters() {
+        Trace.state(
+            "remote.heaters",
+            "n=" + _heaters.value.size + " " + _heaters.value.joinToString("|") { v ->
+                v.key + "(" + (v.roomTemp ?: "?") + "/" + (v.setpoint ?: "?") + "," + v.mode +
+                    (if (v.stale) ",stale" else "") + (v.error?.let { ",err=" + it } ?: "") + ")"
+            },
+        )
+    }
+
     private fun succeed(dto: StatusDto) {
         val now = System.currentTimeMillis()
         // Only a real recovery counts: the very first connection is not a "reconnect".
@@ -516,6 +571,8 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
                 pollIntervalSec = dto.interval.takeIf { it in 15..3600 } ?: c.pollIntervalSec,
             )
         }
+        publishConnection()
+        publishHeaters()
         // Back online after an outage (or the first connection of this session): retry heaters the
         // cache gave up on and fill the gap at once.
         if (reconnected || lastBackfillTs == 0L) {
@@ -531,6 +588,9 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
         _connection.update { c ->
             c.copy(online = false, lastError = message, offlineSince = c.offlineSince ?: now, reconnectedAt = null)
         }
+        Trace.event("remote.fail", "err" to message)
+        publishConnection()
+        publishHeaters()
     }
 
     private fun view(s: HeaterStatusDto): HeaterView {
@@ -577,6 +637,7 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
     ): Reply {
         if (base.isEmpty()) throw IOException("No remote hub address configured")
         var conn: HttpURLConnection? = null
+        val started = System.nanoTime()
         try {
             val c = URL(base + path).openConnection() as HttpURLConnection
             conn = c
@@ -593,10 +654,48 @@ class RemoteRepository(context: Context, private val settings: Settings) : Heate
             }
             val status = c.responseCode
             val stream: InputStream? = if (status in 200..299) c.inputStream else c.errorStream
-            return Reply(status, stream?.bufferedReader()?.use { it.readText() } ?: "")
+            val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            if (Trace.enabled) {
+                Trace.event(
+                    "http.out", "method" to method, "path" to path, "status" to status,
+                    "ms" to Trace.millis(started), "bytes" to body.length, "url" to base,
+                )
+            }
+            return Reply(status, body)
+        } catch (e: IOException) {
+            Trace.event("http.out", "method" to method, "path" to path, "ms" to Trace.millis(started), "err" to Trace.describe(e), "url" to base)
+            throw e
         } finally {
             runCatching { conn?.disconnect() }
         }
+    }
+
+    // Observability for the harness dump: which remote-mode loops are alive right now.
+    fun debugJobs(): Map<String, Any?> = mapOf(
+        "poll" to (job?.isActive == true),
+        "debounce" to (debounceJob?.isActive == true),
+        "backfill" to (backfillJob?.isActive == true),
+        "networkCallback" to (netCallback != null),
+        "backoffMs" to backoffMs,
+        "lastBackfillTs" to lastBackfillTs,
+        "lastSync" to lastSync.toMap(),
+        "cachedLabels" to _heaters.value.map { it.key },
+        "online" to _connection.value.online,
+    )
+
+    // Debug harness only: drop the phone's own history cache.
+    fun clearCache() {
+        cache.clear()
+        lastSync.clear()
+        synchronized(backfillAttemptedEmpty) { backfillAttemptedEmpty.clear() }
+        lastBackfillTs = 0L
+    }
+
+    // Row counts of the phone's own history cache, per heater, over the whole retention window.
+    fun cacheStats(): Map<String, Any?> {
+        val since = System.currentTimeMillis() / 1000L - RemoteCache.RETENTION_DAYS * 86_400L
+        val perHeater = _heaters.value.associate { v -> v.key to cache.count(v.key, since) }
+        return mapOf("perHeater" to perHeater, "sinceSec" to since)
     }
 
     companion object {

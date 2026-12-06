@@ -3,6 +3,7 @@ package com.mohit.dimplex.data
 import android.content.Context
 import android.os.Build
 import com.mohit.dimplex.hub.HubLog
+import com.mohit.dimplex.trace.Trace
 import java.util.UUID
 
 class Settings(context: Context) {
@@ -32,6 +33,11 @@ class Settings(context: Context) {
     var serviceEnabled: Boolean
         get() = p.getBoolean("service", false)
         set(v) = record("service", v) { it.putBoolean("service", v) }
+
+    // Harness tracing: only honoured in a debug build (see [com.mohit.dimplex.trace.Trace]).
+    var traceEnabled: Boolean
+        get() = p.getBoolean("trace", false)
+        set(v) = record("trace", v) { it.putBoolean("trace", v) }
 
     /** Hub mode: serve the web page + JSON API on [hubPort] from the tracking service. */
     var hubEnabled: Boolean
@@ -74,6 +80,16 @@ class Settings(context: Context) {
             p.edit().putString("hub_id", fresh).apply()
             return fresh
         }
+
+    // Debug harness only: wipe every preference (a reset puts the app back to first-run state).
+    fun clearAll() {
+        p.edit().clear().commit()
+    }
+
+    // Debug harness only: pin the hub id to a fixed value (never called in normal use).
+    fun setHubId(value: String) {
+        p.edit().putString("hub_id", value.trim()).apply()
+    }
 
     /** Display name shared with peers and shown in the UI; defaults to the device model. */
     var hubName: String
@@ -119,6 +135,7 @@ class Settings(context: Context) {
         e.apply()
         if (previous == value) return
         HubLog.info(HubLog.HUB, "setting $key = ${if (key.contains("token") || key.contains("secret")) "…" else value}")
+        if (key != "trace") Trace.event("setting", "key" to key, "value" to value)
     }
 }
 

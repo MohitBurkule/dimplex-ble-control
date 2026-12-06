@@ -1,15 +1,10 @@
 package com.mohit.dimplex.ble
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothManager
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanFilter
-import android.bluetooth.le.ScanResult
-import android.bluetooth.le.ScanSettings
-import android.content.Context
-import android.util.Log
+import com.mohit.dimplex.ble.radio.RadioProvider
 import com.mohit.dimplex.data.AppDb
 import com.mohit.dimplex.data.RssiSample
+import com.mohit.dimplex.trace.Trace
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -17,45 +12,42 @@ import kotlinx.coroutines.launch
  * Continuous BLE scan filtered to known heater addresses; stores advertisement RSSI.
  * Samples are rate-limited per heater to one every [minIntervalMs]. Note heaters stop advertising
  * while connected, so there are gaps during polls.
+ *
+ * The scan itself comes from [RadioProvider], so the harness radio feeds advertisements here too.
  */
 @SuppressLint("MissingPermission")
-class RssiScanner(private val ctx: Context, private val db: AppDb, private val scope: CoroutineScope, private val minIntervalMs: Long = 5_000) {
+class RssiScanner(private val db: AppDb, private val scope: CoroutineScope, private val minIntervalMs: Long = 5_000) {
     private val last = HashMap<String, Long>()
-    private var running = false
+    private var scan: AutoCloseable? = null
     private var addresses: Set<String> = emptySet()
 
-    private val cb = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult) = record(result)
-        override fun onBatchScanResults(results: MutableList<ScanResult>) = results.forEach(::record)
-        override fun onScanFailed(errorCode: Int) { Log.w("DimplexScan", "scan failed $errorCode"); running = false }
-    }
+    // True while a scan is registered with the radio (dump/observability).
+    val running: Boolean get() = scan != null
 
-    private fun record(r: ScanResult) {
-        val id = r.device.address.uppercase()
+    private fun record(address: String, rssi: Int) {
+        val id = address.uppercase()
         val now = System.currentTimeMillis()
         synchronized(last) {
             if (now - (last[id] ?: 0) < minIntervalMs) return
             last[id] = now
         }
-        scope.launch { db.rssi().insert(RssiSample(heaterId = id, ts = now, rssi = r.rssi, source = "adv")) }
+        Trace.event("ble.adv", "addr" to id, "rssi" to rssi)
+        scope.launch { db.rssi().insert(RssiSample(heaterId = id, ts = now, rssi = rssi, source = "adv")) }
     }
 
     fun start(addrs: Set<String>) {
-        if (running && addrs == addresses) return
+        if (scan != null && addrs == addresses) return
         stop()
         addresses = addrs
         if (addrs.isEmpty()) return
-        val scanner = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter?.bluetoothLeScanner ?: return
-        // Filters are required for scanning to continue with the screen off.
-        val filters = addrs.map { ScanFilter.Builder().setDeviceAddress(it).build() }
-        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build()
-        runCatching { scanner.startScan(filters, settings, cb); running = true }
-            .onFailure { Log.w("DimplexScan", "startScan failed", it) }
+        scan = runCatching {
+            RadioProvider.radio.scan(addrs) { address, rssi -> record(address, rssi) }
+        }.onFailure { Trace.event("ble.scan.error", "err" to it.message) }.getOrNull()
     }
 
     fun stop() {
-        if (!running) return
-        running = false
-        runCatching { (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter?.bluetoothLeScanner?.stopScan(cb) }
+        val s = scan ?: return
+        scan = null
+        runCatching { s.close() }
     }
 }

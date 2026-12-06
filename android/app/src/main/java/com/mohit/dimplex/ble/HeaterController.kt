@@ -1,11 +1,12 @@
 package com.mohit.dimplex.ble
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.mohit.dimplex.app
+import com.mohit.dimplex.ble.radio.HeaterLink
+import com.mohit.dimplex.ble.radio.RadioProvider
 import com.mohit.dimplex.data.AppDb
 import com.mohit.dimplex.data.HeaterConfig
 import com.mohit.dimplex.data.HeaterStore
@@ -14,15 +15,16 @@ import com.mohit.dimplex.data.RssiSample
 import com.mohit.dimplex.data.Settings
 import com.mohit.dimplex.hub.CommandTracker
 import com.mohit.dimplex.hub.HubLog
+import com.mohit.dimplex.trace.Trace
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
 
 data class LinkStatus(
     val busy: Boolean = false, val lastError: String? = null, val failures: Int = 0, val model: String? = null,
@@ -35,15 +37,24 @@ data class LinkStatus(
  * All heater I/O goes through here. The shared [BleLock] mutex ensures only one GATT connection at a
  * time — polling, UI, Tasker and the hub server all queue here; each operation connects, does its work,
  * and disconnects so other clients (the Dimplex phone app) can connect.
+ *
+ * The radio itself is reached through [HeaterRadio][com.mohit.dimplex.ble.radio.HeaterRadio], so a
+ * test harness can substitute a simulated one without changing anything below.
  */
 @SuppressLint("MissingPermission")
 class HeaterController(private val ctx: Context, private val db: AppDb, private val store: HeaterStore, private val settings: Settings) {
     private val _status = MutableStateFlow<Map<String, LinkStatus>>(emptyMap())
     val status: StateFlow<Map<String, LinkStatus>> = _status
-    private val adapter get() = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
 
-    private fun setStatus(id: String, f: (LinkStatus) -> LinkStatus) =
+    private fun setStatus(id: String, f: (LinkStatus) -> LinkStatus) {
         _status.update { it + (id to f(it[id] ?: LinkStatus())) }
+        val s = _status.value[id] ?: return
+        Trace.state(
+            "hc.status." + id,
+            "busy=" + s.busy + " err=" + s.lastError + " fail=" + s.failures +
+                " model=" + s.model + " clock=" + s.clock + " pre=" + s.preemptive + " owd=" + s.openWindow,
+        )
+    }
 
     /**
      * Run [block] holding the Bluetooth lock. [onStage] reports progress to the caller (the hub's
@@ -53,68 +64,141 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
     private suspend fun <T> withHeater(
         h: HeaterConfig,
         onStage: (String) -> Unit = {},
-        block: suspend (GattSession) -> T,
+        block: suspend (HeaterLink) -> T,
     ): T {
-        onStage(CommandTracker.QUEUED)
-        return BleLock.mutex.withLock {
-            onStage(CommandTracker.CONNECTING)
-            val a = adapter ?: throw GattException("no bluetooth adapter")
-            if (!a.isEnabled) throw GattException("bluetooth off")
-            val device = a.getRemoteDevice(h.address)
-            setStatus(h.id) { it.copy(busy = true) }
-            try {
-                // Bonding retries for up to its own budget; the timeout here is a last resort so a
-                // system pairing dialog left open can never block the Bluetooth lock forever.
-                val bonded = withTimeoutOrNull(PAIR_TIMEOUT_MS) {
-                    Pairing.ensureBonded(ctx, device, h.label, h.pin)
-                } ?: false
-                if (!bonded) throw GattException("pairing failed")
-                var last: Throwable? = null
-                // First connection attempt sometimes fails; retry with short backoff.
-                for (attempt in 0 until 3) {
-                    if (attempt > 0) delay(1_000L * attempt * attempt + 500)
-                    val s = try { GattSession.open(ctx, device) } catch (e: CancellationException) { throw e } catch (e: Throwable) {
-                        last = e; Log.w(TAG, "${h.label}: connect attempt ${attempt + 1} failed: ${e.message}")
-                        HubLog.warn(HubLog.BLE, "connect attempt ${attempt + 1} failed: ${e.message}", h.label)
-                        continue
+        val stage: (String) -> Unit = { s ->
+            Trace.event("cmd.stage", "heater" to h.label, "stage" to s)
+            onStage(s)
+        }
+        stage(CommandTracker.QUEUED)
+        return Trace.span("ble.session", "heater" to h.label, "addr" to h.address) {
+            BleLock.withLock(h.label) {
+                stage(CommandTracker.CONNECTING)
+                if (!RadioProvider.radio.isEnabled()) throw GattException("bluetooth off")
+                setStatus(h.id) { it.copy(busy = true) }
+                try {
+                    // Bonding retries for up to its own budget; the timeout here is a last resort so a
+                    // system pairing dialog left open can never block the Bluetooth lock forever.
+                    val bonded = withTimeoutOrNull(PAIR_TIMEOUT_MS) {
+                        RadioProvider.radio.ensureBonded(h.address, h.label, h.pin)
+                    } ?: false
+                    if (!bonded) throw GattException("pairing failed")
+                    var last: Throwable? = null
+                    // First connection attempt sometimes fails; retry with short backoff.
+                    for (attempt in 0 until 3) {
+                        if (attempt > 0) delay(1_000L * attempt * attempt + 500)
+                        val link = try {
+                            Trace.span("ble.connect", "heater" to h.label, "attempt" to attempt + 1) {
+                                RadioProvider.radio.open(h.address)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            last = e
+                            Log.w(TAG, "${h.label}: connect attempt ${attempt + 1} failed: ${e.message}")
+                            HubLog.warn(HubLog.BLE, "connect attempt ${attempt + 1} failed: ${e.message}", h.label)
+                            Trace.event("ble.connect.failed", "heater" to h.label, "attempt" to attempt + 1, "err" to e.message)
+                            continue
+                        }
+                        try {
+                            val r = block(TracingLink(h, link))
+                            setStatus(h.id) { it.copy(lastError = null, failures = 0) }
+                            ctx.app.hub.markOk(h)
+                            if (attempt > 0) HubLog.info(HubLog.BLE, "succeeded on attempt ${attempt + 1}", h.label)
+                            return@withLock r
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            // The heater often drops the link right after applying a change, or a write/read
+                            // times out. Every command writes absolute values, so redo it on a fresh connection.
+                            last = e
+                            Log.w(TAG, "${h.label}: command attempt ${attempt + 1} failed: ${e.message}")
+                            HubLog.warn(HubLog.BLE, "command attempt ${attempt + 1} failed (${e.message}), retrying", h.label)
+                            Trace.event("ble.attempt.failed", "heater" to h.label, "attempt" to attempt + 1, "err" to e.message)
+                            stage(CommandTracker.CONNECTING)
+                            continue
+                        } finally {
+                            link.close()
+                        }
                     }
-                    try {
-                        val r = block(s)
-                        setStatus(h.id) { it.copy(lastError = null, failures = 0) }
-                        ctx.app.hub.markOk(h)
-                        if (attempt > 0) HubLog.info(HubLog.BLE, "succeeded on attempt ${attempt + 1}", h.label)
-                        return@withLock r
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Throwable) {
-                        // The heater often drops the link right after applying a change, or a write/read
-                        // times out. Every command writes absolute values, so redo it on a fresh connection.
-                        last = e
-                        Log.w(TAG, "${h.label}: command attempt ${attempt + 1} failed: ${e.message}")
-                        HubLog.warn(HubLog.BLE, "command attempt ${attempt + 1} failed (${e.message}), retrying", h.label)
-                        onStage(CommandTracker.CONNECTING)
-                        continue
-                    } finally {
-                        s.close()
+                    throw last ?: GattException("connect failed")
+                } catch (e: Throwable) {
+                    if (e !is CancellationException) {
+                        val msg = e.message ?: e.javaClass.simpleName
+                        setStatus(h.id) { it.copy(lastError = msg, failures = it.failures + 1) }
+                        HubLog.error(HubLog.BLE, "link failed: $msg", h.label)
+                        ctx.app.hub.markFail(h, msg)
+                        Trace.event("ble.session.failed", "heater" to h.label, "err" to msg)
                     }
+                    throw e
+                } finally {
+                    setStatus(h.id) { it.copy(busy = false) }
                 }
-                throw last ?: GattException("connect failed")
-            } catch (e: Throwable) {
-                if (e !is CancellationException) {
-                    val msg = e.message ?: e.javaClass.simpleName
-                    setStatus(h.id) { it.copy(lastError = msg, failures = it.failures + 1) }
-                    HubLog.error(HubLog.BLE, "link failed: $msg", h.label)
-                    ctx.app.hub.markFail(h, msg)
-                }
-                throw e
-            } finally {
-                setStatus(h.id) { it.copy(busy = false) }
             }
         }
     }
 
+    // Every GATT read/write/rssi of a session is traced with its uuid, payload, duration and result.
+    private class TracingLink(private val h: HeaterConfig, private val inner: HeaterLink) : HeaterLink {
+        override suspend fun read(uuid: UUID): ByteArray {
+            if (!Trace.enabled) return inner.read(uuid)
+            val t0 = System.nanoTime()
+            return try {
+                val v = inner.read(uuid)
+                Trace.event(
+                    "ble.op", "heater" to h.label, "op" to "read", "uuid" to uuid.toString(),
+                    "hex" to Trace.hexBrief(v), "ms" to Trace.millis(t0),
+                )
+                v
+            } catch (e: Throwable) {
+                Trace.event(
+                    "ble.op", "heater" to h.label, "op" to "read", "uuid" to uuid.toString(),
+                    "ms" to Trace.millis(t0), "err" to Trace.describe(e),
+                )
+                throw e
+            }
+        }
+
+        override suspend fun write(uuid: UUID, value: ByteArray) {
+            if (!Trace.enabled) return inner.write(uuid, value)
+            val t0 = System.nanoTime()
+            try {
+                inner.write(uuid, value)
+                Trace.event(
+                    "ble.op", "heater" to h.label, "op" to "write", "uuid" to uuid.toString(),
+                    "hex" to Trace.hexBrief(value), "ms" to Trace.millis(t0),
+                )
+            } catch (e: Throwable) {
+                Trace.event(
+                    "ble.op", "heater" to h.label, "op" to "write", "uuid" to uuid.toString(),
+                    "hex" to Trace.hexBrief(value), "ms" to Trace.millis(t0), "err" to Trace.describe(e),
+                )
+                throw e
+            }
+        }
+
+        override suspend fun rssi(): Int {
+            if (!Trace.enabled) return inner.rssi()
+            val t0 = System.nanoTime()
+            return try {
+                val v = inner.rssi()
+                Trace.event("ble.op", "heater" to h.label, "op" to "rssi", "value" to v, "ms" to Trace.millis(t0))
+                v
+            } catch (e: Throwable) {
+                Trace.event(
+                    "ble.op", "heater" to h.label, "op" to "rssi", "ms" to Trace.millis(t0),
+                    "err" to Trace.describe(e),
+                )
+                throw e
+            }
+        }
+
+        override fun close() = inner.close()
+        override val disconnected: Boolean get() = inner.disconnected
+    }
+
     /** Read everything of interest from an open session and persist it. */
-    private suspend fun readAll(h: HeaterConfig, s: GattSession): Reading {
+    private suspend fun readAll(h: HeaterConfig, s: HeaterLink): Reading {
         suspend fun <T> opt(f: suspend () -> T): T? = try { f() } catch (e: CancellationException) { throw e } catch (e: Exception) {
             Log.w(TAG, "${h.label}: ${e.message}")
             HubLog.warn(HubLog.BLE, "read/write failed: ${e.message}", h.label)
@@ -161,7 +245,7 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
         return r
     }
 
-    suspend fun poll(h: HeaterConfig, onStage: (String) -> Unit = {}): Reading {
+    suspend fun poll(h: HeaterConfig, onStage: (String) -> Unit = {}): Reading = Trace.span("poll.heater", "heater" to h.label) {
         val r = withHeater(h, onStage) { s ->
             onStage(CommandTracker.VERIFYING)
             readAll(h, s)
@@ -172,7 +256,7 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
                 "heating=${r.heating} watts=${r.watts}",
             h.label,
         )
-        return r
+        r
     }
 
     /** Set target temperature (leaves Frost first by switching to Eco), then read back. */
@@ -236,7 +320,7 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
     /** Read the 7-day schedule (day 0..6), raw slots including dummies. */
     suspend fun readSchedule(h: HeaterConfig): List<List<Dimplex.Slot>> = withHeater(h) { s -> readDays(s) }
 
-    private suspend fun readDays(s: GattSession): List<List<Dimplex.Slot>> = (0..6).map { day ->
+    private suspend fun readDays(s: HeaterLink): List<List<Dimplex.Slot>> = (0..6).map { day ->
         s.write(Dimplex.SCHEDULE, Dimplex.scheduleReadCmd(day)); delay(400)
         Dimplex.parseSchedule(s.read(Dimplex.SCHEDULE)) ?: throw GattException("short schedule read (day $day)")
     }
@@ -275,6 +359,7 @@ class HeaterController(private val ctx: Context, private val db: AppDb, private 
             setStatus(h.id) { it.copy(lastError = msg, failures = it.failures + 1, busy = false) }
             HubLog.error(HubLog.BLE, msg, h.label)
             ctx.app.hub.markFail(h, msg)
+            Trace.event("poll.heater.timeout", "heater" to h.label, "ms" to timeoutMs)
             msg
         } catch (e: CancellationException) {
             throw e
