@@ -6,6 +6,7 @@ visible (per-heater error + log lines), and when the heater answers again the po
 without a restart.
 """
 from harness.radio import now_ms
+from harness.invariants import ts_ms
 from harness.scenarios import common as c
 from harness.scenarios.base import NodeSpec, Scenario
 
@@ -83,7 +84,7 @@ def _health(dump, label):
 
 async def _fresh_reading(ctx, node, label, since_ms):
     reading = await c.reading(ctx, node, label)
-    return bool(reading and (reading.get("ts") or 0) > since_ms)
+    return bool(reading and ts_ms(reading.get("ts")) > since_ms)
 
 
 SCENARIO = PollStall()

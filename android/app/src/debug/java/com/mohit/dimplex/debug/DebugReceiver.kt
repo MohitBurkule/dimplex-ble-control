@@ -19,6 +19,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -93,7 +94,7 @@ class DebugReceiver : BroadcastReceiver() {
         val s = app.settings
         fun str(key: String): String? = body[key]?.jsonPrimitive?.contentOrNull()
         fun bool(key: String): Boolean? = body[key]?.jsonPrimitive?.let { p -> runCatching { p.content.toBooleanStrict() }.getOrNull() }
-        fun int(key: String): Int? = body[key]?.jsonPrimitive?.intOrNull
+        fun int(key: String): Int? = body[key]?.jsonPrimitive?.let { it.intOrNull ?: it.doubleOrNull?.toInt() }
 
         str("nodeName")?.let { if (it.isNotBlank()) s.hubName = it }
         str("hubName")?.let { if (it.isNotBlank()) s.hubName = it }

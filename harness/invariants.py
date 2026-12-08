@@ -137,6 +137,12 @@ async def unknown_heater(ctx):
     return issues
 
 
+def ts_ms(ts):
+    """The real app reports unix SECONDS (like cli/hub.py); FakeHub used ms. Accept both."""
+    ts = int(ts or 0)
+    return ts * 1000 if ts < 100_000_000_000 else ts
+
+
 @check("reading_age", continuous=True)
 async def reading_age(ctx):
     """A heater reachable by a live hub must have a reading at most 3 intervals + 10 s old."""
@@ -180,7 +186,7 @@ async def reading_age(ctx):
             disturbed = getattr(ctx, "fault_times", {}).get(addr, 0)
             if now - disturbed < limit_ms:
                 continue      # we just broke this heater's radio on purpose: no freshness claim
-            age = now - int(reading.get("ts") or 0)
+            age = now - ts_ms(reading.get("ts"))
             if age > limit_ms:
                 issues.append(Issue(
                     "reading_age",
@@ -311,7 +317,7 @@ async def history_integrity(ctx):
                 hist = await node.get(f"/api/history?heater={quote(label)}&hours=1")
             except Exception:
                 continue
-            rows = hist.get("history") or []
+            rows = (hist if isinstance(hist, list) else hist.get("history")) or []
             prev = None
             for row in rows:
                 ts = row.get("ts")
@@ -332,7 +338,7 @@ async def history_integrity(ctx):
             # slow BLE op legitimately stretches a cycle (reading_age is the tighter check).
             limit_ms = (2 * interval + max(5.0, interval)) * 1000
             for a, b in zip(rows, rows[1:]):
-                gap = (b.get("ts") or 0) - (a.get("ts") or 0)
+                gap = ts_ms(b.get("ts")) - ts_ms(a.get("ts"))
                 if gap > limit_ms and in_range_for_alive_hub(ctx, label):
                     issues.append(Issue(
                         "history_gap", f"{name}: {label} gap {gap / 1000:.0f}s "
@@ -391,6 +397,8 @@ async def spans_balanced(ctx):
         for span_id, row in begins.items():
             if (row.get("t") or 0) > last_t - grace:
                 continue      # still in flight when the trace was snapshotted
+            if str(row.get('name', '')).startswith('loop.'):
+                continue      # long-lived service loops live as long as the process
             end = ends.get(span_id)
             if end is None:
                 issues.append(Issue("spans_balanced",

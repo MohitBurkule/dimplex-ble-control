@@ -386,7 +386,9 @@ class Adb:
             argv += ["--es", "json", json.dumps(payload)]
         if seq is not None:
             argv += ["--es", "seq", str(seq)]
-        return await self.shell(*argv, timeout=timeout)
+        # adb joins the args and the device shell parses them again: quote every one (JSON has quotes)
+        import shlex
+        return await self.shell(" ".join(shlex.quote(a) for a in argv), timeout=timeout)
 
 
 # --------------------------------------------------------------------------- debug receiver

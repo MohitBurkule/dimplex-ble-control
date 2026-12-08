@@ -237,6 +237,13 @@ class EmulatorNode(HttpMixin, Node):
                 raise NodeError(f"{self.name}: adb forward failed: {res.out}{res.err}")
             self._forwarded = True
         await self.adb.install(self.apk)
+        # Android 14 refuses to start the foreground service from a broadcast unless the app is
+        # whitelisted from battery restrictions and holds its runtime permissions.
+        await self.adb.shell("pm", "clear", self.package)   # clean state even on a reused AVD
+        await self.adb.shell("cmd", "deviceidle", "whitelist", f"+{self.package}")
+        for perm in ("BLUETOOTH_SCAN", "BLUETOOTH_CONNECT", "ACCESS_FINE_LOCATION",
+                     "ACCESS_COARSE_LOCATION", "POST_NOTIFICATIONS"):
+            await self.adb.shell("pm", "grant", self.package, f"android.permission.{perm}")
         self.logcat = emu.LogcatCollector(self.adb, self.out_dir / f"{self.name}-logcat.txt")
         await self.logcat.start()
         return self

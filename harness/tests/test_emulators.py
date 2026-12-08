@@ -118,7 +118,8 @@ def test_adb_command_construction():
         assert runner.calls[-1][-2:] == ["tcp:9410", "tcp:8099"]
         await adb.broadcast("start", {"a": 1}, seq=3)
         line = runner.calls[-1]
-        assert "--es" in line and "start" in line and json.dumps({"a": 1}) in line
+        joined = " ".join(line)
+        assert "--es" in joined and "start" in joined and json.dumps({"a": 1}) in joined
     asyncio.run(run())
 
 

@@ -4,6 +4,7 @@ The hub runs with a fast time_scale so readings differ, two hubs split ownership
 history overlaps, and the remote's path is down while the history accumulates. When the path comes
 back the remote backfills its cache and the scenario checks for gaps and duplicates.
 """
+from harness.invariants import ts_ms
 from harness.scenarios import common as c
 from harness.scenarios.base import NodeSpec, Scenario
 
@@ -84,7 +85,7 @@ class HistoryBackfill(Scenario):
         for label in LABELS:
             rows = await _cache_rows(remote, label, 1) or []
             gaps = [(x["ts"], y["ts"]) for x, y in zip(rows, rows[1:])
-                    if (y["ts"] - x["ts"]) > limit_ms]
+                    if ts_ms(y["ts"]) - ts_ms(x["ts"]) > limit_ms]
             await ctx.assert_that(not gaps, f"{label}: {len(gaps)} gap(s) in the remote cache",
                                   node="node3", heater=label,
                                   evidence={"gaps": gaps[:3], "rows": len(rows)})

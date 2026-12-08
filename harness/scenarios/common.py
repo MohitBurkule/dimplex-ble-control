@@ -49,7 +49,8 @@ async def owner_of(ctx, node, label):
 
 
 async def history(ctx, node, label, hours=1):
-    return (await node.get(f"/api/history?heater={quote(label)}&hours={hours}")).get("history") or []
+    data = await node.get(f"/api/history?heater={quote(label)}&hours={hours}")
+    return (data if isinstance(data, list) else data.get("history")) or []
 
 
 async def wait_history_rows(ctx, node, label, count, timeout=45.0):

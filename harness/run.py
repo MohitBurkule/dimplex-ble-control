@@ -27,7 +27,7 @@ from harness import emulators as emu                       # noqa: E402
 from harness import scenarios as scenario_registry          # noqa: E402
 from harness.invariants import Checker, Issue                # noqa: E402
 from harness.netproxy import Proxy                          # noqa: E402
-from harness.nodes import FakeNode, EmulatorNode, ports_for  # noqa: E402
+from harness.nodes import FakeNode, EmulatorNode, ports_for, DEVICE_HUB_PORT  # noqa: E402
 from harness.radio import Radio                              # noqa: E402
 from harness.report import Timeline, now_ms                 # noqa: E402
 
@@ -413,10 +413,10 @@ class Driver:
                 "hubEnabled": spec.hub_enabled,
                 "hubName": spec.name,
                 "hubId": f"hub-{spec.name}",
-                "hubPort": (emu.DEVICE_HUB_PORT if not self.cfg.fake else node.hub.port),
+                "hubPort": (DEVICE_HUB_PORT if not self.cfg.fake else node.hub.port),
                 "hubToken": TOKEN,
                 "peers": peers,
-                "pollSeconds": self.scenario.poll_seconds,
+                "pollSeconds": int(self.scenario.poll_seconds),
                 "scanEnabled": True,
                 "remote": {"enabled": remote_url is not None, "url": remote_url,
                            "token": TOKEN},
@@ -567,7 +567,7 @@ class Driver:
             tl.driver_action("driver_error", detail=err)
         tl.ended_at = now_ms()
         tl.meta = {"fake": self.cfg.fake, "seed": self.cfg.seed,
-                   "pollSeconds": self.scenario.poll_seconds,
+                   "pollSeconds": int(self.scenario.poll_seconds),
                    "radio": {"tcp": self.radio.tcp_port, "http": self.radio.http_port},
                    "proxy": {"http": self.proxy.http_port}}
         tl.write(self.out_dir)
