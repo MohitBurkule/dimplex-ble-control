@@ -22,6 +22,9 @@ import kotlinx.serialization.json.put
 object DebugDump {
     private const val REDACTED = "***"
 
+    /** Cap on the per-heater cache dump, so one huge cache cannot inflate the reply file. */
+    private const val MAX_CACHE_POINTS = 2_000
+
     suspend fun dump(app: DimplexApp): JsonObject {
         val now = System.currentTimeMillis()
         return buildJsonObject {
@@ -157,8 +160,36 @@ object DebugDump {
         }))
         put("hubs", any(r.hubs.value.map { mapOf("hubName" to it.hubName, "hubId" to it.hubId, "appVersion" to it.appVersion) }))
         put("cache", any(runCatching { r.cacheStats() }.getOrElse { mapOf("error" to it.message) }))
+        // Every cached point per heater (unix seconds, the shape the charts read), so a scenario can
+        // check gaps and duplicates across hubs. Read-only; RemoteCache.range is the app's own query.
+        put("cachePoints", cachePoints(app))
         put("cacheRetentionDays", RemoteCache.RETENTION_DAYS)
         put("jobs", any(r.debugJobs()))
+    }
+
+    /** The remote cache contents for every known heater, oldest point first. */
+    private fun cachePoints(app: DimplexApp): JsonObject = buildJsonObject {
+        val r = app.remote
+        val sinceSec = System.currentTimeMillis() / 1000L - RemoteCache.RETENTION_DAYS * 86_400L
+        val cache = runCatching { RemoteCache(app) }.getOrNull()
+        for (v in r.heaters.value) {
+            val points = runCatching { cache?.range(v.key, sinceSec) }.getOrNull() ?: emptyList()
+            put(v.key, buildJsonArray {
+                for (p in points.take(MAX_CACHE_POINTS)) {
+                    add(
+                        buildJsonObject {
+                            put("ts", p.ts)
+                            put("room", p.room)
+                            put("target", p.target)
+                            put("mode", p.mode)
+                            put("heating", p.heating)
+                            put("rssi", p.rssi)
+                            put("hubId", p.hubId)
+                        },
+                    )
+                }
+            })
+        }
     }
 
     private fun jobs(app: DimplexApp): JsonObject = buildJsonObject {

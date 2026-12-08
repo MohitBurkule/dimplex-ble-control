@@ -39,8 +39,10 @@ class BasicLocal(Scenario):
             await ctx.assert_that(ts == sorted(ts), f"{label}: history not time ordered",
                                   node="node1", heater=label, evidence={"ts": ts[:5]})
             logs = await hub.get(f"/api/logs?heater={c.quote(label)}&limit=20")
-            await ctx.assert_that("logs" in logs, f"{label}: /api/logs has no logs key",
-                                  node="node1", heater=label)
+            await ctx.assert_that(isinstance(logs, list) and bool(logs),
+                                  f"{label}: /api/logs returned no event rows: {logs!r:.200}",
+                                  node="node1", heater=label,
+                                  evidence={"logs": logs[:3] if isinstance(logs, list) else logs})
             entries = [e for e in (await c.status(ctx, hub))["heaters"]
                        if e["label"] == label]
             await ctx.assert_that(entries and entries[0].get("reading"),
@@ -48,7 +50,7 @@ class BasicLocal(Scenario):
                                   heater=label)
 
         hubs = await hub.get("/api/hubs")
-        names = [h.get("hub") for h in hubs.get("hubs", [])]
+        names = [h.get("hubName") for h in hubs.get("hubs", [])]
         await ctx.assert_that("node1" in names, f"/api/hubs does not list this hub: {names}",
                               node="node1")
         dto = await hub.get("/api/hub")

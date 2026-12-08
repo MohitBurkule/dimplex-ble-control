@@ -14,7 +14,10 @@ class TwoHubsOwnership(Scenario):
     name = "two_hubs_ownership"
     description = "2 hubs: one owner per heater, forwarding, RSSI flips, partition then heal"
     poll_seconds = 0.5
-    timeout_s = 240.0
+    # ownership is re-evaluated every 2 minutes in the app (HubRuntime.refreshOwnership loop), so
+    # every ownership change needs up to one full period before both hubs agree
+    owner_timeout = 150.0
+    timeout_s = 700.0
 
     def build(self, node_count=None):
         return [
@@ -39,17 +42,18 @@ class TwoHubsOwnership(Scenario):
             await coro
         await c.wait_readings(ctx, one, HEATERS)
         await c.wait_readings(ctx, two, HEATERS)
-        await c.wait_owner(ctx, one, HEATERS[0], "node1")
-        await c.wait_owner(ctx, two, HEATERS[0], "node1")
-        await c.wait_owner(ctx, one, HEATERS[1], "node2")
-        await c.wait_owner(ctx, two, HEATERS[1], "node2")
+        t = self.owner_timeout
+        await c.wait_owner(ctx, one, HEATERS[0], "node1", timeout=t)
+        await c.wait_owner(ctx, two, HEATERS[0], "node1", timeout=t)
+        await c.wait_owner(ctx, one, HEATERS[1], "node2", timeout=t)
+        await c.wait_owner(ctx, two, HEATERS[1], "node2", timeout=t)
 
         # a command to the non-owner is forwarded and mirrored
         cmd = await ctx.command(two, HEATERS[0], "temp", {"temp": 23})
         await ctx.assert_that(cmd.get("done"), f"forwarded command failed: {cmd}", node="node2",
                               heater=HEATERS[0], evidence={"cmd": cmd})
-        await ctx.assert_that(cmd.get("owner") == "node1",
-                              f"command handled by {cmd.get('owner')}, expected node1",
+        await ctx.assert_that(cmd.get("ownerHub") == "node1",
+                              f"command handled by {cmd.get('ownerHub')}, expected node1",
                               node="node2", heater=HEATERS[0])
         heater, _ = await c.radio_heater(ctx, HEATERS[0])
         await ctx.assert_that(heater and heater.get("target") == 23,
@@ -59,8 +63,8 @@ class TwoHubsOwnership(Scenario):
         # ownership follows RSSI
         await ctx.rssi("node1", a, -85)
         await ctx.rssi("node2", a, -40)
-        await c.wait_owner(ctx, two, HEATERS[0], "node2", timeout=40)
-        await c.wait_owner(ctx, one, HEATERS[0], "node2", timeout=40)
+        await c.wait_owner(ctx, two, HEATERS[0], "node2", timeout=t)
+        await c.wait_owner(ctx, one, HEATERS[0], "node2", timeout=t)
 
         # partition: neither hub can see the other, so both claim everything for a while
         await ctx.proxy_fault("node1", {"kind": "down"})
@@ -78,8 +82,8 @@ class TwoHubsOwnership(Scenario):
         # heal and settle
         await ctx.proxy_fault("node1", None)
         await ctx.proxy_fault("node2", None)
-        await c.wait_owner(ctx, one, HEATERS[0], "node2", timeout=40)
-        await c.wait_owner(ctx, two, HEATERS[1], "node2", timeout=40)
+        await c.wait_owner(ctx, one, HEATERS[0], "node2", timeout=t)
+        await c.wait_owner(ctx, two, HEATERS[1], "node2", timeout=t)
         final = await ctx.state()
         owners = {}
         for name, node in ctx.nodes.items():

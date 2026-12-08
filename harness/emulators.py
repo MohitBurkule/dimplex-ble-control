@@ -26,7 +26,9 @@ PACKAGE = "com.mohit.dimplex"
 DEBUG_RECEIVER = "com.mohit.dimplex/com.mohit.dimplex.debug.DebugReceiver"
 EXTERNAL_FILES = f"/sdcard/Android/data/{PACKAGE}/files"
 APK_PATH = ROOT / "android/app/build/outputs/apk/debug/app-debug.apk"
-LOG_TAGS = ("DIMTRACE", "DIMDBG")
+# DIMTRACE/DIMDBG carry the harness evidence; DimplexHub/DimplexRemote carry the app's own
+# warnings (bind failures, accept errors, peer problems) that explain a stuck run.
+LOG_TAGS = ("DIMTRACE", "DIMDBG", "DimplexHub", "DimplexRemote")
 
 
 # --------------------------------------------------------------------------- environment
@@ -164,21 +166,63 @@ CRASH_PATTERNS = (
 )
 
 
-def scan_crashes(lines):
-    """Find crash/ANR/StrictMode evidence in collected logcat lines."""
-    hits = []
+def trace_pids(lines):
+    """PIDs seen in DIMTRACE lines: the app processes this run actually ran in."""
+    pids = set()
     for line in lines:
+        if parse_trace_line(line):
+            rec = parse_logcat_line(line)
+            if rec:
+                pids.add(rec["pid"])
+    return pids
+
+
+def scan_crashes(lines, package=PACKAGE, pids=None):
+    """Crash/ANR/StrictMode evidence *of the app under test* in collected logcat lines.
+
+    The emulator logcat also carries every other process on the device (systemui, chrome,
+    gms), and those crash or ANR on a loaded host for reasons that have nothing to do with the
+    app. A crash block names its process a line or two after the header ("Process: <pkg>, PID:"),
+    an ANR names it inline ("ANR in <pkg>"), so both are matched against [package].
+    """
+    hits = []
+    last_of_kind = {}
+    our_pids = set(pids or ())
+    for i, line in enumerate(lines):
         rec = parse_logcat_line(line)
         hay = line if rec is None else f'{rec["tag"]}: {rec["msg"]}'
-        for kind, pattern in CRASH_PATTERNS:
-            if pattern.search(hay):
-                hits.append({"kind": kind, "line": line.rstrip("\n"), "t": rec and rec["ts"]})
-                break
+        kind = next((k for k, pattern in CRASH_PATTERNS if pattern.search(hay)), None)
+        if kind is None:
+            continue
+        # a crash block (fatal exception / native crash) names its process in the next few lines;
+        # an ANR names it inline; StrictMode only exists in the process that enabled it, where the
+        # harness trace tells us the app's pid
+        window = "\n".join(lines[i:i + 8])
+        ours = package in hay or package in window or (rec and rec["pid"] in our_pids)
+        if not ours:
+            continue
+        if i - last_of_kind.get(kind, -100) < 8:
+            continue       # same block, already recorded
+        last_of_kind[kind] = i
+        hits.append({"kind": kind, "line": line.rstrip("\n"), "t": rec and rec["ts"]})
     return hits
 
 
 def reply_filename(seq):
     return f"debug-reply-{seq}.json"
+
+
+def _answers(reply, seq):
+    """A reply belongs to `seq` when it carries no seq or one at least as new (stale files do not)."""
+    if not isinstance(reply, dict):
+        return False
+    got = reply.get("seq")
+    if got is None:
+        return True
+    try:
+        return int(got) >= int(seq)
+    except (TypeError, ValueError):
+        return True
 
 
 # --------------------------------------------------------------------------- UI automation
@@ -421,9 +465,9 @@ class DebugReceiver:
         tried = self.files_dir + "/" + reply_filename(seq)
         while time.monotonic() < deadline:
             reply = await self._read_json(tried)
-            if reply is not None:
+            if reply is not None and _answers(reply, seq):
                 return reply
-            reply = await self._newest_reply()
+            reply = await self._newest_reply(seq)
             if reply is not None:
                 return reply
             await asyncio.sleep(poll)
@@ -438,14 +482,20 @@ class DebugReceiver:
         except json.JSONDecodeError:
             return None
 
-    async def _newest_reply(self):
+    async def _newest_reply(self, seq=None):
+        """The newest reply file, but only when it answers `seq` (a stale file must never be used)."""
         res = await self.adb.ls(self.files_dir)
         if not res.ok:
             return None
         names = [n for n in res.out.split() if n.startswith("debug-reply-") and n.endswith(".json")]
         if not names:
             return None
-        return await self._read_json(f"{self.files_dir}/{max(names)}")
+        reply = await self._read_json(f"{self.files_dir}/{names[-1]}")
+        if reply is None:
+            return None
+        if seq is not None and not _answers(reply, seq):
+            return None
+        return reply
 
     async def clear_replies(self):
         await self.adb.shell("rm", "-f", f"{self.files_dir}/debug-reply-*.json".replace("*", "*"),
@@ -495,7 +545,8 @@ class LogcatCollector:
         return [t for t in (parse_trace_line(line) for line in self.lines()) if t]
 
     def crashes(self):
-        return scan_crashes(self.lines())
+        lines = self.lines()
+        return scan_crashes(lines, pids=trace_pids(lines))
 
 
 # --------------------------------------------------------------------------- emulator

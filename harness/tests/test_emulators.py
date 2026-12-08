@@ -13,8 +13,10 @@ LOGCAT = [
     "12-06 10:54:53.123  1234  1250 I DIMTRACE: " + TRACE,
     "12-06 10:54:53.200  1234  1250 I DIMDBG  : {\"cmd\":\"dump\"}",
     "12-06 10:54:54.000  1234  1250 E AndroidRuntime: FATAL EXCEPTION: main",
+    "12-06 10:54:54.010  1234  1250 E AndroidRuntime: Process: com.mohit.dimplex, PID: 1234",
     "12-06 10:54:54.100  1234  1250 I ActivityManager: ANR in com.mohit.dimplex",
     "12-06 10:54:55.000  1234  1250 E StrictMode: StrictMode policy violation; ~duration=50 ms",
+    "12-06 10:54:55.500   560  2993 E ActivityManager: ANR in com.android.systemui",
     "--------- beginning of crash",
     "12-06 10:54:56.000  1234  1250 W DIMDBG  : a continuation line that is not a log header",
 ]
@@ -59,8 +61,10 @@ def test_logcat_argv_and_parsing():
 
 
 def test_crash_detection():
-    hits = emu.scan_crashes(LOGCAT)
+    hits = emu.scan_crashes(LOGCAT, pids=emu.trace_pids(LOGCAT))
+    # the systemui ANR in the fixture is another process's problem, not the app's
     assert {h["kind"] for h in hits} == {"fatal", "anr", "strictmode"}
+    assert all("systemui" not in h["line"] for h in hits)
     assert emu.scan_crashes(LOGCAT[:2]) == []
 
 
@@ -74,7 +78,7 @@ def test_logcat_collector_reads_a_file(tmp_path):
 
 def test_debug_receiver_waits_for_the_reply_file():
     async def run():
-        adb = FakeAdb(reply_seq=1, payload={"node": "node1", "ok": True})
+        adb = FakeAdb(reply_seq=1, payload={"node": "node1", "ok": True, "seq": 1})
         receiver = emu.DebugReceiver(adb)
         reply = await receiver.send("dump", timeout=2, settle=0.01, poll=0.01)
         assert reply["node"] == "node1"
@@ -88,7 +92,7 @@ def test_debug_receiver_waits_for_the_reply_file():
 def test_debug_receiver_falls_back_to_the_newest_reply_file():
     async def run():
         adb = FakeAdb(reply_seq=None, files=["debug-reply-4.json"],
-                      payload_by_file={"debug-reply-4.json": {"cmd": "dump"}})
+                      payload_by_file={"debug-reply-4.json": {"cmd": "dump", "seq": 2}})
         receiver = emu.DebugReceiver(adb)
         reply = await receiver.send("dump", timeout=1, settle=0.01, poll=0.01)
         assert reply["cmd"] == "dump"

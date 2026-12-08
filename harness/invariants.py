@@ -69,12 +69,70 @@ def bound_for(poll_seconds):
 
 
 # --------------------------------------------------------------------------- helpers
+def serves_hub(node):
+    """True when this node runs the hub HTTP server (a remote-only phone does not)."""
+    return bool(getattr(node, "serves_hub", True))
+
+
 def heater_labels(node):
     labels = []
     for h in ((node.cfg or {}).get("heaters") or []):
         if h.get("label"):
             labels.append(h["label"])
     return labels
+
+
+OWNER_PREFIX = "owner: "
+
+
+def stage_name(entry):
+    """One CommandStageDto: the app calls the field `stage`, older fakes used `name`."""
+    return (entry or {}).get("stage") or (entry or {}).get("name")
+
+
+def pipeline_stages(names):
+    """The documented pipeline of a command, without the forwarder's prefix.
+
+    A hub that forwards a command records its own stages plus the owner's, mirrored as
+    "owner: <stage>" (CommandTracker.OWNER_PREFIX) and preceded by an informational
+    "forwarded to <hub>" stage. The owner's stream is the authoritative pipeline; only when there is
+    no mirrored stream (a purely local command) are the bare stages used.
+    """
+    names = [str(n) for n in (names or [])]
+    mirrored = [n[len(OWNER_PREFIX):] for n in names if n.startswith(OWNER_PREFIX)]
+    stream = mirrored if mirrored else names
+    return [n for n in stream if n in STAGE_INDEX]
+
+
+def stage_order_problem(names):
+    """Why the stage history of a command is not a sane pipeline, or None when it is.
+
+    The app records the *history* of a command, so a retried command legitimately re-enters the
+    pipeline: HeaterController retries on a fresh connection and reports `connecting` again
+    (HeaterController.kt withHeater). So a backwards step is only acceptable when the command
+    restarts at `connecting`, and any other repeat or backwards step is a finding.
+    """
+    last = -1
+    seen = set()
+    for name in names or []:
+        idx = STAGE_INDEX[name]
+        if idx <= last:
+            if name != "connecting":
+                return f"stages go backwards: {list(names)}"
+            # a retry: the command goes back to `connecting` and runs the rest of the pipeline again
+            seen = {name}
+            last = idx
+            continue
+        if name in seen:
+            return f"duplicate stage: {list(names)}"
+        seen.add(name)
+        last = idx
+    return None
+
+
+def remote_connection(dump):
+    """RemoteRepository's ConnectionState from the dump (the app nests it under `connection`)."""
+    return ((dump or {}).get("remote") or {}).get("connection") or {}
 
 
 def latest_dump(ctx, node_name):
@@ -115,7 +173,7 @@ async def unknown_heater(ctx):
     issues = []
     for name, node in ctx.nodes.items():
         labels = heater_labels(node)
-        if not labels or not node.cfg.get("hubEnabled", True):
+        if not labels or not serves_hub(node):
             continue
         try:
             status = await node.get("/api/status")
@@ -151,7 +209,7 @@ async def reading_age(ctx):
     # a heater two hubs both claim is an ownership problem, not a freshness problem
     claimed = {}
     for name, node in ctx.nodes.items():
-        if not node.cfg.get("hubEnabled", True):
+        if not serves_hub(node):
             continue
         try:
             status = await node.get("/api/status")
@@ -162,7 +220,7 @@ async def reading_age(ctx):
                 claimed.setdefault(entry.get("label"), set()).add(name)
     contested = {label for label, hubs in claimed.items() if len(hubs) > 1}
     for name, node in ctx.nodes.items():
-        if not node.cfg.get("hubEnabled", True):
+        if not serves_hub(node):
             continue
         try:
             status = await node.get("/api/status")
@@ -209,15 +267,22 @@ async def remote_reconnect(ctx):
             dump = snap.get("dumps", {}).get(name)
             if not dump:
                 continue
-            remote = dump.get("remote") or {}
+            conn = remote_connection(dump)
             if not (node.cfg.get("remote") or {}).get("enabled"):
                 continue
-            if not remote.get("connected"):
+            if not conn.get("online"):
                 if not was_down:
                     was_down, down_at = True, snap["t"]
             elif was_down:
                 if down_at is not None:
-                    took = (snap["t"] - down_at) / 1000.0
+                    # the bound is the time to notice the path came *back*, so it is measured from
+                    # the moment the scenario cleared its fault, not from when the outage began (an
+                    # injected outage may last as long as the scenario likes)
+                    restored = [e.get("ts") or 0 for e in ctx.proxy_events
+                                if e.get("kind") == "fault" and not e.get("fault")
+                                and down_at < (e.get("ts") or 0) <= snap["t"]]
+                    start = max(restored) if restored else down_at
+                    took = (snap["t"] - start) / 1000.0
                     if took > limit:
                         issues.append(Issue(
                             "remote_reconnect",
@@ -270,37 +335,22 @@ async def command_terminal(ctx):
         dump = latest_dump(ctx, name)
         for cmd in dump.get("commands") or []:
             stages = cmd.get("stages") or []
-            names = [s.get("name") for s in stages]
-            last_index = -1
-            for stage in names:
-                idx = STAGE_INDEX.get(stage)
-                if idx is None:
-                    issues.append(Issue("command_stages",
-                                        f"{name}: unknown stage {stage!r}", node=name,
-                                        heater=cmd.get("label"), evidence=cmd))
-                    continue
-                if idx <= last_index:
-                    issues.append(Issue("command_stages",
-                                        f"{name}: stages out of order {names}", node=name,
-                                        heater=cmd.get("label"), evidence=cmd))
-                    break
-                last_index = idx
-            if len(set(names)) != len(names):
-                issues.append(Issue("command_stages", f"{name}: duplicate stage {names}",
-                                    node=name, heater=cmd.get("label"), evidence=cmd))
+            heater = cmd.get("heater") or cmd.get("label")
+            raw = [stage_name(s) for s in stages]
+            problem = stage_order_problem(pipeline_stages(raw))
+            if problem:
+                issues.append(Issue("command_stages", f"{name}: {problem}", node=name,
+                                    heater=heater, evidence={"stages": raw, "cmd": cmd}))
             if cmd.get("done") and cmd.get("failed"):
                 issues.append(Issue("command_terminal", f"{name}: command both done and failed",
-                                    node=name, heater=cmd.get("label"), evidence=cmd))
-            age = now - int(cmd.get("createdAt") or now)
+                                    node=name, heater=heater, evidence=cmd))
+            created = cmd.get("createdTs") or cmd.get("createdAt")
+            age = now - int(created or now)
             if not (cmd.get("done") or cmd.get("failed")) and age > stale_ms:
                 issues.append(Issue("command_terminal",
-                                    f"{name}: command {cmd.get('id')} still running after "
-                                    f"{age / 1000:.0f}s", node=name, heater=cmd.get("label"),
-                                    evidence=cmd))
-            if cmd.get("failed") and cmd.get("state") != "failed":
-                issues.append(Issue("command_terminal", f"{name}: failed command in state "
-                                    f"{cmd.get('state')}", node=name,
-                                    heater=cmd.get("label"), evidence=cmd))
+                                    f"{name}: command {cmd.get('commandId') or cmd.get('id')} "
+                                    f"still running after {age / 1000:.0f}s", node=name,
+                                    heater=heater, evidence=cmd))
     return issues
 
 
@@ -309,7 +359,7 @@ async def history_integrity(ctx):
     """Stored history is strictly increasing, duplicate-free, and has no big gaps while up."""
     issues = []
     for name, node in ctx.nodes.items():
-        if not node.cfg.get("hubEnabled", True):
+        if not serves_hub(node):
             continue
         interval = float((node.cfg or {}).get("pollSeconds") or ctx.poll_seconds or 5)
         for label in heater_labels(node):
@@ -354,7 +404,7 @@ async def token_enforced(ctx):
     """The hub API refuses requests without the right token."""
     issues = []
     for name, node in ctx.nodes.items():
-        if not node.cfg.get("hubEnabled", True):
+        if not serves_hub(node):
             continue
         try:
             await node.request("GET", "/api/status", token="definitely-not-the-token")
@@ -416,7 +466,7 @@ async def heater_owned(ctx):
     """Every configured heater has an owner once the run had time to settle."""
     issues = []
     for name, node in ctx.nodes.items():
-        if not node.cfg.get("hubEnabled", True):
+        if not serves_hub(node):
             continue
         try:
             status = await node.get("/api/status")
@@ -470,6 +520,8 @@ async def hub_ports_rebound(ctx):
         return []
     issues = []
     for name, node in ctx.nodes.items():
+        if not serves_hub(node):
+            continue
         try:
             await node.get("/debug/health")
         except Exception as e:

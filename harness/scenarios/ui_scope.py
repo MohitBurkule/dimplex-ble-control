@@ -35,7 +35,7 @@ class UiScope(Scenario):
         await ctx.assert_that(True, "fake mode: ui_event drives the command path, no real UI",
                               severity="info")
         cmd = await ctx.ui_event(remote, "set_temp", heater=label, temp=20)
-        done = await ctx.wait_until(lambda: _terminal(remote, cmd["id"]), timeout=30,
+        done = await ctx.wait_until(lambda: _terminal(remote, cmd["commandId"]), timeout=30,
                                     what="ui command completed")
         await ctx.assert_that(done.get("done") and not done.get("failed"),
                               f"ui command did not finish: {done}", node="node2", heater=label)
@@ -43,21 +43,28 @@ class UiScope(Scenario):
 
         # "rotate" and "background" have no fake equivalent; the command record must stay valid
         cmd2 = await ctx.ui_event(remote, "set_mode", heater=label, mode="eco")
-        done2 = await ctx.wait_until(lambda: _terminal(remote, cmd2["id"]), timeout=30,
+        done2 = await ctx.wait_until(lambda: _terminal(remote, cmd2["commandId"]), timeout=30,
                                      what="second ui command completed")
         await ctx.assert_that(done2.get("done"), f"second ui command failed: {done2}",
                              node="node2", heater=label)
         await ctx.assert_that(True, "ui_scope simulated with ui_event", node="node2")
 
+    async def shot(self, ctx, node, name):
+        """Screenshot next to the node's logcat, so a UI warning can be looked at."""
+        await node.adb.shell("screencap", "-p", "/sdcard/shot.png")
+        await node.adb.run("pull", "/sdcard/shot.png", str(node.out_dir / f"{node.name}-{name}.png"))
+
     async def real_ui(self, ctx, hub, remote, label):
         ui = remote.ui()                       # UiAutomator over adb
         await ui.launch()
         found = await ui.wait_text(label, timeout=20)
+        await self.shot(ctx, remote, "launch")
         await ctx.assert_that(bool(found), f"heater label {label!r} not on screen after launch",
                               node="node2", severity="warn",
                               evidence={"screen": [n["text"] for n in await ui.nodes()][:20]})
         await ui.tap(label)
         await ctx.sleep(1.0, why="detail screen")
+        await self.shot(ctx, remote, "detail")
 
         # press a temperature control if one is visible, then rotate mid-command
         pressed = False
@@ -82,7 +89,7 @@ class UiScope(Scenario):
                               f"{failed[:2]}", node="node2",
                               evidence={"commands": commands[:5]})
         cancelled = [c for c in commands
-                     if c.get("state") not in ("done", "failed") and
+                     if c.get("stage") not in ("done", "failed") and
                      "cancel" in str(c.get("error") or "").lower()]
         await ctx.assert_that(not cancelled, f"{len(cancelled)} command(s) cancelled by the UI "
                               f"change", node="node2", evidence={"commands": cancelled[:2]})

@@ -75,6 +75,17 @@ class Node:
     async def post(self, path, body=None, **kw):
         return await self.request("POST", path, body=body, **kw)
 
+    @property
+    def serves_hub(self):
+        """True when this node runs the hub HTTP server (a remote-only phone does not).
+
+        The app stops TrackerService in remote mode (DebugReceiver.start), and the hub server lives
+        in that service, so a remote node answers no /api or /debug HTTP at all: its state is only
+        visible through the DebugReceiver `dump`.
+        """
+        remote = (self.cfg or {}).get("remote") or {}
+        return bool((self.cfg or {}).get("hubEnabled", True)) and not remote.get("enabled")
+
     # --- evidence ---
     def traces(self):
         return []
@@ -92,20 +103,34 @@ class Node:
 class HttpMixin:
     """Shared JSON-over-HTTP client for nodes' hub APIs."""
 
+    #: Covers the moment between app start and the socket being bound. network_churn does not use it.
+    RETRY_DELAYS = (0.5, 1.0, 2.0)
+
     async def _http(self, base, method, path, body=None, token=None, timeout=15.0):
         import aiohttp
         url = base.rstrip("/") + path
         headers = {"Authorization": f"Bearer {token}"} if token else {}
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as s:
-            async with s.request(method, url, headers=headers, json=body) as res:
-                text = await res.text()
-                try:
-                    payload = json.loads(text) if text else None
-                except json.JSONDecodeError:
-                    payload = {"text": text}
-                if res.status >= 400:
-                    raise NodeError(f"{method} {url} -> {res.status}: {text[:400]}")
-                return payload
+        attempts = 1 + (len(self.RETRY_DELAYS) if method in ("GET", "HEAD") else 0)
+        last_error = None
+        for attempt in range(attempts):
+            try:
+                async with aiohttp.ClientSession(
+                        timeout=aiohttp.ClientTimeout(total=timeout)) as s:
+                    async with s.request(method, url, headers=headers, json=body) as res:
+                        text = await res.text()
+                        try:
+                            payload = json.loads(text) if text else None
+                        except json.JSONDecodeError:
+                            payload = {"text": text}
+                        if res.status >= 400:
+                            raise NodeError(f"{method} {url} -> {res.status}: {text[:400]}")
+                        return payload
+            except (aiohttp.ClientConnectionError, ConnectionResetError) as e:
+                last_error = e
+                if attempt + 1 >= attempts:
+                    break
+                await asyncio.sleep(self.RETRY_DELAYS[attempt])
+        raise NodeError(f"{method} {url} failed after {attempts} attempt(s): {last_error}")
 
 
 class FakeNode(HttpMixin, Node):
@@ -263,7 +288,12 @@ class EmulatorNode(HttpMixin, Node):
         return await self.receiver.send("reset")
 
     async def dump(self):
-        return await self.receiver.send("dump")
+        """The DebugDump state document itself (the broadcast reply wraps it in `state`)."""
+        reply = await self.receiver.send("dump")
+        if not reply.get("ok", True):
+            raise NodeError(f"{self.name}: dump failed: {reply.get('error')}")
+        state = reply.get("state")
+        return state if isinstance(state, dict) else reply
 
     async def ui_event(self, name, **kv):
         return await self.receiver.send("ui_event", {"name": name, **kv})
@@ -283,7 +313,40 @@ class EmulatorNode(HttpMixin, Node):
             except Exception as e:   # server not up yet
                 last = e
                 await asyncio.sleep(0.5)
-        raise NodeError(f"{self.name}: hub never answered /debug/health ({last})")
+        raise NodeError(f"{self.name}: hub never answered /debug/health ({last}){await self._diagnose()}")
+
+    async def wait_started(self, timeout=60.0):
+        """Wait until a remote-only node answers the DebugReceiver (it serves no HTTP at all)."""
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            try:
+                dump = await self.dump()
+                if dump.get("node") and (dump.get("remote") or {}).get("connection") is not None:
+                    return True
+            except Exception as e:   # noqa: BLE001 - app still starting
+                last = e
+            await asyncio.sleep(0.5)
+        raise NodeError(f"{self.name}: debug receiver never answered dump ({last})")
+
+    async def _diagnose(self):
+        """What the device says when the hub port does not answer: service state + app warnings."""
+        out = []
+        try:
+            svc = await self.adb.shell("dumpsys", "activity", "services", self.package, timeout=20)
+            for line in svc.out.splitlines():
+                if any(k in line for k in ("ServiceRecord", "app=", "startRequested", "isForeground")):
+                    out.append(line.strip())
+        except Exception as e:      # noqa: BLE001 - diagnostics must never mask the real error
+            out.append(f"dumpsys failed: {e!r}")
+        try:
+            if self.logcat:
+                lines = [l for l in self.logcat.lines()
+                         if "DimplexHub" in l or "DimplexRemote" in l or "AndroidRuntime" in l]
+                out.extend(lines[-15:])
+        except Exception:
+            pass
+        return ("\n  " + "\n  ".join(out)) if out else ""
 
     def ui(self):
         """uiautomator/adb UI driver for this emulator."""

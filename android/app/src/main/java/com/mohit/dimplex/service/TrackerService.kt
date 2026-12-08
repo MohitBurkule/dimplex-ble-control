@@ -295,9 +295,9 @@ class TrackerService : LifecycleService() {
     }
 
     /**
-     * The listening socket is bound to 0.0.0.0, but after Wi-Fi or the VPN came back the interfaces it
-     * answers on are different, and an accept error leaves the server dead until the service restarts.
-     * So a network change restarts the server if needed and always re-binds the socket.
+     * The listening socket is bound to 0.0.0.0, so it already answers on interfaces that appear later.
+     * Never close it on a network change: Android reports those often and every close drops clients.
+     * A change only restarts the server if its accept loop has died.
      */
     private fun registerNetworkWatch() {
         if (netCallback != null) return
@@ -340,8 +340,6 @@ class TrackerService : LifecycleService() {
             delay(2_000L)
             val server = hub ?: return@launch
             server.ensureRunning(lifecycleScope)
-            server.rebind()
-            HubLog.info(HubLog.HUB, "network changed: hub server re-bound on 0.0.0.0:${app.settings.hubPort}")
         }
     }
 

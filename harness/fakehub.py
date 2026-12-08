@@ -27,6 +27,13 @@ from aiohttp import web
 from harness.model import MODE_IDS, GattError, cu, mode_name
 
 COMMAND_STAGES = ("received", "queued", "connecting", "writing", "verifying", "done")
+#: Per-op timeout of the fake's radio client. The radio is on 127.0.0.1 and its slowest injected
+#: fault is a few hundred ms, so a stalled op must fail fast: at the real app's 10 s a single lost
+#: reply would park a poll cycle for longer than the freshness bound.
+OP_TIMEOUT_S = 2.5
+#: Peer /api/hub snapshots are cached this long, like HubRuntime.peerHubs (15 s, shortened for a
+#: fast fake run) — a blackholed peer must not stretch every poll cycle.
+PEER_CACHE_MS = 2_000
 CMD_MIN, CMD_MAX = 7, 30
 
 
@@ -102,7 +109,7 @@ class RadioClient:
         self._reader_task = None
         self.adv = {}            # addr -> (rssi, ts)
 
-    async def connect(self, timeout=10.0):
+    async def connect(self, timeout=OP_TIMEOUT_S):
         self.reader, self.writer = await asyncio.wait_for(
             asyncio.open_connection(self.host, self.port), timeout)
         self._reader_task = asyncio.ensure_future(self._read_loop())
@@ -112,6 +119,15 @@ class RadioClient:
         return self
 
     async def _read_loop(self):
+        try:
+            await self._read_lines()
+        finally:
+            # the radio dropped the socket (or a fault cut it): mark the client disconnected now,
+            # so the next rpc reconnects instead of waiting out its op timeout
+            self.writer = None
+            self.reader = None
+
+    async def _read_lines(self):
         while True:
             line = await self.reader.readline()
             if not line:
@@ -130,7 +146,7 @@ class RadioClient:
             elif msg["ev"] == "disconnected" and self.on_disconnect:
                 self.on_disconnect(msg["addr"], msg.get("reason"))
 
-    async def rpc(self, op, timeout=10.0, **kv):
+    async def rpc(self, op, timeout=OP_TIMEOUT_S, **kv):
         if not self.writer:
             raise ConnectionError("radio client not connected")
         self._id += 1
@@ -227,11 +243,17 @@ class FakeHub:
         self.commands = {}          # id -> command
         self.command_order = []
         self.peer_cache = {}        # url -> {"hub": dto, "ok": bool, "ts": ms}
+        self.peers_fetched_at = 0
         self.remote = {"connected": False, "last_ok_ts": None, "unreachable_since": None,
                        "reconnects": 0, "fail_count": 0, "last_error": None, "status": None,
                        "cache": {}, "backfill": None, "backfill_rows": 0}
         self.owner_cache = {}
-        self.tailscale = {"up": True, "last_down_ts": None, "down_count": 0}
+        # addr -> strongest advertisement RSSI seen, like rssi.maxSince(now - 30 min) in the app
+        self.adv_max = {}
+        self.poll = {"lastCycleTs": None, "nextCycleTs": None, "lastCycleOk": 0,
+                     "lastCycleFailed": 0, "loopAliveTs": None, "stalls": 0}
+        self.tailscale = {"up": True, "last_up_ts": now_ms(), "last_down_ts": None,
+                          "down_count": 0}
         self.logs = []
         self.started_at = now_ms()
         self.rc = None
@@ -242,13 +264,19 @@ class FakeHub:
         self._started = False
 
     # ------------------------------------------------------------------ plumbing
+    def event_dto(self, row):
+        """EventDto: {ts, hubId, level, category, heater, message}."""
+        return {"ts": row.get("ts"), "hubId": self.hub_id, "level": row.get("level"),
+                "category": row.get("category"), "heater": row.get("heater"),
+                "message": row.get("msg")}
+
     def log(self, level, category, msg, heater=None):
         self.logs.append({"ts": now_ms(), "level": level, "category": category, "msg": msg,
                           "heater": heater})
         if len(self.logs) > 5000:
             del self.logs[:1000]
 
-    async def radio_rpc(self, op, timeout=10.0, **kv):
+    async def radio_rpc(self, op, timeout=OP_TIMEOUT_S, **kv):
         if self.rc is None or not self.rc.connected:
             await self._ensure_radio()
         try:
@@ -272,6 +300,9 @@ class FakeHub:
         return self.rc
 
     def _on_adv(self, addr, rssi):
+        previous = self.adv_max.get(addr)
+        if previous is None or rssi > previous:
+            self.adv_max[addr] = rssi
         label = self.label_for_addr(addr)
         if label:
             self.trace.state("adv_rssi", {"heater": label, "rssi": rssi})
@@ -356,10 +387,12 @@ class FakeHub:
         self.commands = {}
         self.command_order = []
         self.peer_cache = {}
+        self.peers_fetched_at = 0
         self.remote = {"connected": False, "last_ok_ts": None, "unreachable_since": None,
                        "reconnects": 0, "fail_count": 0, "last_error": None, "status": None,
                        "cache": {}, "backfill": None, "backfill_rows": 0}
         self.logs = []
+        self.adv_max = {}
         self.started_at = now_ms()
         self._stopped = asyncio.Event()
         self.trace.event("reset")
@@ -380,16 +413,26 @@ class FakeHub:
                 continue
 
     async def poll_cycle(self):
+        started = now_ms()
+        self.poll["loopAliveTs"] = started
         with self.trace.span("poll_cycle", pollSeconds=self.poll_seconds):
             owners = await self.owners()
+            ok = failed = 0
             for h in self.heaters:
                 owner = owners.get(h["label"])
-                if not owner or owner["hub"] != self.name:
+                if not owner or owner["name"] != self.name:
                     continue
-                await self.poll_heater(h)
+                if await self.poll_heater(h):
+                    ok += 1
+                else:
+                    failed += 1
             await self.refresh_peers()
+        self.poll.update({"lastCycleTs": now_ms(), "lastCycleOk": ok,
+                          "lastCycleFailed": failed,
+                          "nextCycleTs": now_ms() + int(self.poll_seconds * 1000)})
 
     async def poll_heater(self, h):
+        """Poll one heater; returns True when it produced a reading."""
         label = h["label"]
         health = self.health.setdefault(label, {"lastPollTs": None, "lastOkTs": None,
                                                 "lastErrorTs": None, "lastError": None,
@@ -408,6 +451,11 @@ class FakeHub:
                 health["okCount"] += 1
                 health["consecutiveFailures"] = 0
                 health["lastError"] = None
+                # the app logs one line per heater per successful poll (HeaterController.poll)
+                self.log("info", "BLE",
+                         f"poll ok: mode={reading.get('mode')} target={reading.get('target')} "
+                         f"room={reading.get('room')} watts={reading.get('watts')}", label)
+                return True
             except (GattError, asyncio.TimeoutError, ConnectionError) as e:
                 health["lastErrorTs"] = now_ms()
                 health["lastError"] = str(e)
@@ -445,18 +493,52 @@ class FakeHub:
     def store_reading(self, label, reading):
         rows = self.readings.setdefault(label, [])
         if rows and reading["ts"] <= rows[-1]["ts"]:
-            reading = dict(reading, ts=rows[-1]["ts"] + 1)   # ts strictly increasing in the DB
+            # the API reports unix seconds, so sub-second polls must not collide
+            reading = dict(reading, ts=rows[-1]["ts"] + 1000)
+        elif rows and reading["ts"] // 1000 <= rows[-1]["ts"] // 1000:
+            # same second as the previous row: give it the next one so ts stays strictly increasing
+            reading = dict(reading, ts=(rows[-1]["ts"] // 1000 + 1) * 1000)
         rows.append(reading)
         if len(rows) > 5000:
             del rows[:1000]
         self.trace.state("latest_reading", {"heater": label, **reading})
 
+    # ------------------------------------------------------------------ app wire shapes
+    @staticmethod
+    def reading_dto(row):
+        """ReadingDto: the app reports ts in unix SECONDS (see HubDto.readingDto)."""
+        if not row:
+            return None
+        return {
+            "ts": int(row["ts"]) // 1000 if int(row["ts"]) > 100_000_000_000 else int(row["ts"]),
+            "mode": row.get("mode") or "?",
+            "target": row.get("target"),
+            "room": row.get("room"),
+            "heating": row.get("heating"),
+            "watts": row.get("watts"),
+            "rssi": row.get("rssi"),
+            "hubId": row.get("hubId"),
+        }
+
+    @classmethod
+    def history_dto(cls, row):
+        """HistoryDto: same fields as the reading, no watts (the app's history row drops it)."""
+        dto = cls.reading_dto(row) or {}
+        dto.pop("watts", None)
+        return dto
+
     # ------------------------------------------------------------------ ownership
     async def refresh_peers(self):
+        # The app refreshes peers in its own loop and caches /api/hub for 15 s; doing it on every
+        # poll cycle would stretch the cycle by one timeout per unreachable peer (chaos blackholes).
+        now = now_ms()
+        if now - self.peers_fetched_at < PEER_CACHE_MS:
+            return
+        self.peers_fetched_at = now
         for url in self.peers:
             with self.trace.span("peer_hub", url=url):
                 try:
-                    dto = await http_json(url.rstrip("/") + "/api/hub", self.token, timeout=3)
+                    dto = await http_json(url.rstrip("/") + "/api/hub", self.token, timeout=1.5)
                     self.peer_cache[url] = {"hub": dto, "ok": True, "ts": now_ms()}
                 except Exception as e:
                     old = self.peer_cache.get(url, {})
@@ -465,9 +547,8 @@ class FakeHub:
         self.trace.state("peers", {url: bool(c.get("ok")) for url, c in self.peer_cache.items()})
 
     def local_rssi(self, addr):
-        if self.rc and addr in self.rc.adv:
-            return self.rc.adv[addr][0]
-        return None
+        """Strongest advertisement RSSI this hub heard (the app's ownership signal, HubRuntime.localRssi)."""
+        return self.adv_max.get(addr)
 
     async def owners(self):
         """One owner per heater: strongest advertisement RSSI across self and peers."""
@@ -485,13 +566,13 @@ class FakeHub:
                 if addr:
                     mine = self.local_rssi(addr)
                     if mine is not None:
-                        candidates.append({"hub": self.name, "name": self.name, "url": None,
+                        candidates.append({"hub": self.hub_id, "name": self.name, "url": None,
                                            "rssi": mine})
                 for url, cache in self.peer_cache.items():
                     dto = cache.get("hub") or {}
                     for entry in dto.get("heaters", []) or []:
                         if entry.get("label") == label and entry.get("rssi") is not None:
-                            candidates.append({"hub": dto.get("hub"), "name": dto.get("hub"),
+                            candidates.append({"hub": dto.get("hubId"), "name": dto.get("hubName"),
                                                "url": url, "rssi": entry["rssi"]})
                 if not candidates:
                     continue
@@ -499,6 +580,7 @@ class FakeHub:
                 # when their scans differ slightly
                 best = sorted(candidates, key=lambda c: (-c["rssi"], c["name"]))[0]
                 result[label] = best
+            self._owner_cache = result
             self.trace.state("owners", {k: v["name"] for k, v in result.items()})
             return result
 
@@ -515,6 +597,7 @@ class FakeHub:
 
     # ------------------------------------------------------------------ status
     async def status(self, proxy_ok=True):
+        """StatusDto: {hub, interval, heaters:[HeaterStatusDto]} with a nested ReadingDto."""
         owners = await self.owners()
         heaters = []
         labels = sorted(set([h["label"] for h in self.heaters]) |
@@ -524,18 +607,19 @@ class FakeHub:
                                           ((cache.get("hub") or {}).get("heaters") or [])]))
         for label in labels:
             owner = owners.get(label)
-            entry = {"label": label, "reading": None, "ownerHubId": None, "ownerHubName": None,
-                     "stale": False, "age": None}
+            entry = {"label": label, "reading": None, "error": None, "age": None, "avg24": None,
+                     "ownerHubId": None, "ownerHubName": None, "stale": False}
             if owner:
                 entry["ownerHubName"] = owner["name"]
                 entry["ownerHubId"] = f"hub-{owner['name']}"
             local_rows = self.readings.get(label) or []
             if owner and owner["name"] == self.name:
                 if local_rows:
-                    entry["reading"] = local_rows[-1]
+                    entry["reading"] = self.reading_dto(local_rows[-1])
                     entry["age"] = max(0, (now_ms() - local_rows[-1]["ts"]) // 1000)
-                else:
-                    entry["error"] = (self.health.get(label) or {}).get("lastError")
+                # HubRuntime.localEntry reports the controller's last error next to the reading, so
+                # a heater that is failing shows up as erroring rather than as merely stale
+                entry["error"] = (self.health.get(label) or {}).get("lastError")
             elif owner and owner["url"] and proxy_ok:
                 try:
                     remote = await self.peer_status(owner["url"])
@@ -543,20 +627,24 @@ class FakeHub:
                         if item.get("label") == label:
                             entry.update({"reading": item.get("reading"),
                                           "age": item.get("age"),
+                                          "error": item.get("error"),
+                                          "avg24": item.get("avg24"),
                                           "ownerHubName": item.get("ownerHubName") or owner["name"],
+                                          "ownerHubId": item.get("ownerHubId") or entry["ownerHubId"],
                                           "stale": bool(item.get("stale"))})
                             break
                 except Exception as e:
                     entry["error"] = f"owner unreachable: {e}"
                     entry["stale"] = True
                     if local_rows:
-                        entry["reading"] = local_rows[-1]
+                        entry["reading"] = self.reading_dto(local_rows[-1])
             else:
                 entry["error"] = "no owner"
             heaters.append(entry)
         return {"hub": self.name, "interval": int(self.poll_seconds), "heaters": heaters}
 
     def hub_dto(self):
+        """HubDto, as served by GET /api/hub (hubId / hubName, nested poll and tailscale)."""
         heaters = []
         for h in self.heaters:
             health = self.health.get(h["label"], {})
@@ -575,59 +663,84 @@ class FakeHub:
                 "rssi": self.local_rssi(h["address"]),
             })
         return {
-            "hub": self.name,
             "hubId": self.hub_id,
+            "hubName": self.name,
+            "appVersion": "fake",
             "uptimeSec": (now_ms() - self.started_at) // 1000,
-            "pollSeconds": int(self.poll_seconds),
             "heaters": heaters,
-            "peerCount": sum(1 for c in self.peer_cache.values() if c.get("ok")),
-            "tailscale": dict(self.tailscale),
-            "threads": 1,
+            "tailscale": {"up": bool(self.tailscale.get("up")),
+                          "lastUpTs": self.tailscale.get("last_up_ts"),
+                          "lastDownTs": self.tailscale.get("last_down_ts"),
+                          "downCountLast24h": self.tailscale.get("down_count", 0)},
+            "poll": {"intervalSec": int(self.poll_seconds),
+                     "lastCycleTs": self.poll["lastCycleTs"],
+                     "nextCycleTs": self.poll["nextCycleTs"],
+                     "lastCycleOk": self.poll["lastCycleOk"],
+                     "lastCycleFailed": self.poll["lastCycleFailed"],
+                     "loopAliveTs": self.poll["loopAliveTs"],
+                     "stalls": self.poll["stalls"]},
+            "serverTime": now_ms(),
         }
+
+    def hubs_dto(self):
+        """HubsDto: this hub first, then every peer that answered, plus the urls in reach."""
+        hubs = [self.hub_dto()]
+        reach = []
+        for url, cache in self.peer_cache.items():
+            dto = cache.get("hub")
+            if dto and cache.get("ok"):
+                hubs.append(dto)
+                reach.append(url)
+        return {"hubs": hubs, "inReach": reach}
+
 
     # ------------------------------------------------------------------ commands
     def new_command(self, label, action, owner=None):
+        """CommandDto, exactly as the app's CommandTracker/CommandDto serialises it."""
         cmd = {
-            "id": uuidlib.uuid4().hex[:12],
-            "label": label,
+            "commandId": uuidlib.uuid4().hex[:12],
+            "heater": label,
             "action": action,
-            "stages": [],
-            "state": "running",
-            "failed": False,
-            "done": False,
-            "error": None,
-            "createdAt": now_ms(),
-            "owner": owner,
-            "attempts": [],
+            "createdTs": now_ms(),
+            "stage": "received",
+            "stages": [{"stage": "received", "ts": now_ms()}],
             "reading": None,
+            "error": None,
+            "ownerHub": owner,
+            "done": False,
+            "failed": False,
+            "attempts": [],          # FakeHub extra: the retry log the driver asserts on
         }
-        self.commands[cmd["id"]] = cmd
-        self.command_order.append(cmd["id"])
+        self.commands[cmd["commandId"]] = cmd
+        self.command_order.append(cmd["commandId"])
         if len(self.command_order) > 2000:
             for old in self.command_order[:1000]:
                 self.commands.pop(old, None)
             del self.command_order[:1000]
-        self.trace.event("command_created", id=cmd["id"], heater=label, action=action, owner=owner)
+        self.trace.event("command_created", id=cmd["commandId"], heater=label, action=action,
+                         owner=owner)
         return cmd
 
     def stage(self, cmd, name):
-        if any(s["name"] == name for s in cmd["stages"]):
+        if cmd["done"] or cmd["failed"] or cmd["stage"] == name:
             return
-        cmd["stages"].append({"name": name, "ts": now_ms()})
-        self.trace.event("command_stage", id=cmd["id"], heater=cmd["label"], stage=name)
+        cmd["stage"] = name
+        cmd["stages"].append({"stage": name, "ts": now_ms()})
+        self.trace.event("command_stage", id=cmd["commandId"], heater=cmd["heater"], stage=name)
 
     def finish(self, cmd, reading=None, error=None):
         if error:
             cmd["failed"] = True
             cmd["error"] = error
-            cmd["state"] = "failed"
-            self.trace.event("command_failed", id=cmd["id"], heater=cmd["label"], err=error)
+            cmd["stage"] = "failed"
+            cmd["stages"].append({"stage": "failed", "ts": now_ms()})
+            self.trace.event("command_failed", id=cmd["commandId"], heater=cmd["heater"], err=error)
         else:
             cmd["done"] = True
-            cmd["state"] = "done"
+            cmd["stage"] = "done"
             cmd["reading"] = reading
-            self.stage(cmd, "done")
-            self.trace.event("command_done", id=cmd["id"], heater=cmd["label"])
+            cmd["stages"].append({"stage": "done", "ts": now_ms()})
+            self.trace.event("command_done", id=cmd["commandId"], heater=cmd["heater"])
 
     async def command(self, label, what, body):
         """POST /api/heater/<label>/<what>: validate, own or forward, run in the background."""
@@ -637,7 +750,7 @@ class FakeHub:
             return None, 404, f"unknown heater {label}"
         cmd = self.new_command(label, action, owner["name"])
         self.stage(cmd, "received")
-        self.log("info", "COMMAND", f"{self.name} {what} {label} -> {owner['name']} ({cmd['id']})",
+        self.log("info", "COMMAND", f"{self.name} {what} {label} -> {owner['name']} ({cmd['commandId']})",
                  label)
         if owner["url"]:
             asyncio.ensure_future(self._forward(cmd, owner, what, body))
@@ -654,25 +767,29 @@ class FakeHub:
 
     async def _forward(self, cmd, owner, what, body):
         url = owner["url"].rstrip("/")
-        with self.trace.span("forward_command", heater=cmd["label"], id=cmd["id"], url=url):
+        with self.trace.span("forward_command", heater=cmd["heater"], id=cmd["commandId"], url=url):
             try:
-                posted = await http_json(f"{url}/api/heater/{urlquote(cmd['label'])}/{what}",
+                posted = await http_json(f"{url}/api/heater/{urlquote(cmd['heater'])}/{what}",
                                          self.token, body=body, timeout=10)
             except Exception as e:
                 return self.finish(cmd, error=f"forward failed: {e}")
-            remote_id = (posted or {}).get("id")
+            remote_id = (posted or {}).get("commandId")
             if not remote_id:
                 return self.finish(cmd, error="owner returned no command id")
-            self.stage(cmd, "queued")
+            # the app reports the mirror with an "owner: " prefix (CommandTracker.OWNER_PREFIX)
+            self.stage(cmd, "forwarded to " + str(owner.get("name") or "owner"))
             deadline = time.monotonic() + 60
+            seen = 0
             while time.monotonic() < deadline:
                 await asyncio.sleep(0.2)
                 try:
                     mirror = await http_json(f"{url}/api/commands/{remote_id}", self.token, timeout=5)
                 except Exception:
                     continue
-                for stage in mirror.get("stages", []):
-                    self.stage(cmd, stage["name"])
+                stages = mirror.get("stages", [])
+                for stage in stages[seen:]:
+                    self.stage(cmd, "owner: " + stage["stage"])
+                seen = len(stages)
                 if mirror.get("failed"):
                     return self.finish(cmd, error=mirror.get("error") or "owner failed")
                 if mirror.get("done"):
@@ -711,7 +828,7 @@ class FakeHub:
                 last_error = str(e)
                 cmd["attempts"].append({"n": attempt, "ok": False, "error": last_error,
                                         "ts": now_ms()})
-                self.trace.event("command_attempt_failed", id=cmd["id"], heater=label,
+                self.trace.event("command_attempt_failed", id=cmd["commandId"], heater=label,
                                  attempt=attempt, err=last_error)
                 self.log("warn", "COMMAND", f"{label} attempt {attempt} failed: {e}", label)
                 await asyncio.sleep(0.3)
@@ -788,7 +905,7 @@ class FakeHub:
             except Exception as e:
                 self.trace.event("backfill_failed", heater=label, err=str(e))
                 continue
-            for row in hist.get("history", hist if isinstance(hist, list) else []):
+            for row in (hist if isinstance(hist, list) else hist.get("history") or []):
                 self._cache_row(label, row)
                 total += 1
         self.remote["backfill"] = {"at": now_ms(), "rows": total}
@@ -797,22 +914,91 @@ class FakeHub:
 
     # ------------------------------------------------------------------ dump
     def dump(self):
+        """The same document the app's DebugDump produces (see DebugDump.kt)."""
+        cache = self.remote["cache"]
         return {
             "node": self.name,
+            "ts": now_ms(),
             "uptimeSec": (now_ms() - self.started_at) // 1000,
-            "settings": {"hubEnabled": self.hub_enabled, "pollSeconds": self.poll_seconds,
-                         "token": "***", "peers": self.peers, "remote": {
-                             "enabled": self.remote_cfg["enabled"], "url": self.remote_cfg["url"],
-                             "token": "***"}},
-            "heaters": [dict(h, health=self.health.get(h["label"])) for h in self.heaters],
-            "status": self.hub_dto(),
-            "commands": [self.commands[i] for i in self.command_order if i in self.commands][-50:],
-            "remote": {k: v for k, v in self.remote.items() if k != "status"},
-            "db": {"readings": sum(len(v) for v in self.readings.values()),
-                   "remoteCache": sum(len(v) for v in self.remote["cache"].values()),
-                   "logs": len(self.logs)},
             "threads": 1,
+            "debug": True,
+            "traceEnabled": self.trace_enabled,
+            "settings": {
+                "pollSeconds": int(self.poll_seconds), "scanEnabled": self.scan_enabled,
+                "serviceEnabled": self._started, "hubEnabled": self.hub_enabled,
+                "hubPort": self.port, "hubName": self.name, "hubId": self.hub_id,
+                "hubToken": "***", "peerHubs": ",".join(self.peers),
+                "remoteEnabled": self.remote_cfg["enabled"],
+                "remoteBaseUrl": self.remote_cfg["url"], "remoteToken": "***",
+                "traceEnabled": self.trace_enabled, "heaterCount": len(self.heaters),
+            },
+            "status": {h["label"]: {
+                "busy": False,
+                "lastError": (self.health.get(h["label"]) or {}).get("lastError"),
+                "failures": (self.health.get(h["label"]) or {}).get("consecutiveFailures", 0),
+            } for h in self.heaters},
+            "latest": {h["label"]: {
+                "address": h["address"],
+                **({k: v for k, v in (self.readings.get(h["label"]) or [{}])[-1].items()}
+                   if self.readings.get(h["label"]) else {}),
+                "ageSec": ((now_ms() - self.readings[h["label"]][-1]["ts"]) // 1000
+                           if self.readings.get(h["label"]) else None),
+                "rssi": self.local_rssi(h["address"]),
+            } for h in self.heaters},
+            "hub": {
+                "thisHub": {"hubId": self.hub_id, "hubName": self.name},
+                "owners": {label: {"hubId": f"hub-{o['name']}", "hubName": o["name"],
+                                   "url": o.get("url")}
+                           for label, o in (self._owner_cache or {}).items()},
+                "peerUrls": self.peers,
+                "peerCache": {url: {"hubName": (c.get("hub") or {}).get("hubName"),
+                                    "hubId": (c.get("hub") or {}).get("hubId")}
+                              for url, c in self.peer_cache.items()},
+                "poll": dict(self.poll),
+                "tailscale": {"up": bool(self.tailscale.get("up")),
+                              "downCountLast24h": self.tailscale.get("down_count", 0)},
+            },
+            "commands": [self._command_dto(self.commands[i]) for i in self.command_order
+                         if i in self.commands][-50:],
+            "remote": {
+                "connection": {"online": bool(self.remote["connected"]),
+                               "lastOkTs": self.remote["last_ok_ts"],
+                               "lastError": self.remote["last_error"],
+                               "hubName": (self.remote.get("status") or {}).get("hub"),
+                               "offlineSince": self.remote.get("unreachable_since"),
+                               "reconnectedAt": None,
+                               "pollIntervalSec": int(self.poll_seconds)},
+                "heaters": [{"key": label, "label": label, "room": entry.get("room"),
+                             "target": entry.get("target"), "mode": entry.get("mode"),
+                             "heating": entry.get("heating"), "ts": entry.get("ts"),
+                             "stale": False, "error": None}
+                            for label, rows in cache.items()
+                            for entry in [dict(sorted(rows.items())[-1][1]) if rows else {}]],
+                "commands": {},
+                "hubs": [{"hubName": (c.get("hub") or {}).get("hubName"),
+                          "hubId": (c.get("hub") or {}).get("hubId")}
+                         for c in self.peer_cache.values() if c.get("ok")],
+                "cache": {"perHeater": {label: len(rows) for label, rows in cache.items()},
+                          "sinceSec": 0},
+                "cachePoints": {label: [dict(row) for _, row in sorted(rows.items())]
+                                for label, rows in cache.items()},
+                "cacheRetentionDays": 30,
+                "backfill": self.remote.get("backfill"),
+                "backfillRows": self.remote.get("backfill_rows", 0),
+                "jobs": {},
+            },
+            "bleLock": {"holder": None, "waiters": 0, "heldMs": 0},
+            "jobs": {"service": self._started, "radio": "fake"},
+            "db": {"readings": sum(len(v) for v in self.readings.values()),
+                   "rssi": 0, "events": len(self.logs),
+                   "telemetry": 0,
+                   "remoteCache": sum(len(v) for v in cache.values())},
+            "radio": {"kind": "fake", "host": self.radio_host, "port": self.radio_port},
         }
+
+    def _command_dto(self, cmd):
+        """CommandDto as GET /api/commands returns it (the retry log is harness-only)."""
+        return {k: v for k, v in cmd.items() if k != "attempts"}
 
     # ------------------------------------------------------------------ HTTP API
     def app(self):
@@ -861,11 +1047,7 @@ class FakeHub:
     async def _h_hubs(self, request):
         if (denied := await self._guard(request)):
             return denied
-        out = [dict(self.hub_dto(), url=None, ok=True)]
-        for url, cache in self.peer_cache.items():
-            out.append({"hub": (cache.get("hub") or {}).get("hub"), "url": url,
-                        "ok": bool(cache.get("ok")), "ts": cache.get("ts")})
-        return web.json_response({"hubs": out})
+        return web.json_response(self.hubs_dto())
 
     async def _h_history(self, request):
         if (denied := await self._guard(request)):
@@ -874,20 +1056,31 @@ class FakeHub:
         hours = float(request.query.get("hours") or 24)
         since = now_ms() - int(hours * 3600 * 1000)
         rows = [r for r in self.readings.get(label, []) if r["ts"] >= since]
-        return web.json_response({"heater": label, "history": rows})
+        # bare JSON list of HistoryDto, exactly like HubServer.localHistory/mergeHistory
+        return web.json_response([self.history_dto(r) for r in rows])
 
     async def _h_logs(self, request):
         if (denied := await self._guard(request)):
             return denied
         heater = request.query.get("heater")
-        rows = [l for l in self.logs if not heater or l.get("heater") == heater]
-        return web.json_response({"logs": rows[-int(request.query.get("limit") or 100):]})
+        level = (request.query.get("level") or "").upper()
+        category = (request.query.get("category") or "").upper()
+        rows = [l for l in self.logs
+                if (not heater or l.get("heater") == heater)
+                and (not level or l.get("level") == level)
+                and (not category or l.get("category") == category)]
+        limit = int(request.query.get("limit") or 100)
+        # bare JSON list of EventDto, exactly like HubServer.logs()
+        return web.json_response([self.event_dto(l) for l in rows[-limit:]])
 
     async def _h_commands(self, request):
         if (denied := await self._guard(request)):
             return denied
-        return web.json_response({"commands": [self.commands[i] for i in self.command_order
-                                               if i in self.commands][-50:]})
+        heater = request.query.get("heater")
+        limit = int(request.query.get("limit") or 50)
+        rows = [self._command_dto(self.commands[i]) for i in reversed(self.command_order)
+                if i in self.commands and (not heater or self.commands[i]["heater"] == heater)]
+        return web.json_response(rows[:limit])
 
     async def _h_command(self, request):
         if (denied := await self._guard(request)):
@@ -895,7 +1088,7 @@ class FakeHub:
         cmd = self.commands.get(request.match_info["cid"])
         if not cmd:
             return web.Response(status=404, text="unknown command")
-        return web.json_response(cmd)
+        return web.json_response(self._command_dto(cmd))
 
     async def _h_act(self, request):
         if (denied := await self._guard(request)):
@@ -918,7 +1111,7 @@ class FakeHub:
         cmd, status, err = await self.command(label, what, body or {})
         if cmd is None:
             return web.Response(status=status, text=err or "error")
-        return web.json_response(cmd, status=status)
+        return web.json_response(self._command_dto(cmd), status=status)
 
     async def _h_tailscale(self, request):
         body = await request.json()
@@ -927,6 +1120,8 @@ class FakeHub:
             self.tailscale["last_down_ts"] = now_ms()
             self.tailscale["down_count"] += 1
             self.log("warn", "TAILSCALE", "tunnel down")
+        if up and not self.tailscale["up"]:
+            self.tailscale["last_up_ts"] = now_ms()
         self.tailscale["up"] = up
         self.trace.state("tailscale_up", up)
         return web.json_response({"ok": True, "tailscale": self.tailscale})

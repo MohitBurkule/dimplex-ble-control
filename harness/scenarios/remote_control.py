@@ -27,7 +27,8 @@ class RemoteControl(Scenario):
         await c.wait_readings(ctx, hub)
         await ctx.wait_until(lambda: _remote_connected(remote), timeout=30,
                              what="remote connected to the hub")
-        via = ctx.route_url("node1")     # the route the remote dials inside Android
+        # the same proxy route the remote app dials inside the emulator, reached from the host
+        via = ctx.host_route_url("node1")
 
         label = ctx.labels[0]
         cmd = await ctx.command(hub, label, "temp", {"temp": 21}, base=via)
@@ -75,17 +76,16 @@ class RemoteControl(Scenario):
 
 
 async def _remote_connected(node):
-    dump = await node.dump()
-    return (dump.get("remote") or {}).get("connected")
+    return c.remote_online(await node.dump())
 
 
 async def _remote_target(node, label, target):
-    # the remote's own merged view is what its screen shows
-    status = await node.get("/api/status")
-    for entry in status.get("heaters", []):
-        if entry.get("label") == label:
-            reading = entry.get("reading") or {}
-            return reading.get("target") == target
+    # the remote's own merged view is what its screen shows; a remote-only phone serves no HTTP,
+    # so this comes from the DebugReceiver dump (RemoteRepository.heaters)
+    dump = await node.dump()
+    for entry in (dump.get("remote") or {}).get("heaters") or []:
+        if entry.get("label") == label or entry.get("key") == label:
+            return entry.get("target") == target
     return False
 
 

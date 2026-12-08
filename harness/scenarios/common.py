@@ -3,7 +3,8 @@
 Everything is written against `RunContext` (harness/run.py) so the same scenario works with real
 emulators and with FakeNode.
 """
-from harness.invariants import STAGE_INDEX
+from harness.invariants import (STAGE_INDEX, pipeline_stages,  # noqa: F401 (re-exported)
+                                stage_name, stage_order_problem)
 
 
 async def status(ctx, node):
@@ -68,26 +69,18 @@ def quote(text):
 
 
 def stage_names(cmd):
-    return [s.get("name") for s in (cmd.get("stages") or [])]
+    """CommandDto.stages -> [name]; the app's CommandStageDto uses `stage`."""
+    return [stage_name(s) for s in (cmd.get("stages") or [])]
 
 
 async def assert_stages(ctx, cmd, node, heater=None, expect_writing=True):
-    """Command stages are a monotonic subsequence of the documented pipeline."""
-    names = stage_names(cmd)
-    ok = True
-    last = -1
-    for name in names:
-        idx = STAGE_INDEX.get(name)
-        if idx is None:
-            await ctx.assert_that(False, f"unknown command stage {name!r}: {names}",
-                                  node=node.name, heater=heater, evidence={"cmd": cmd})
-            return False
-        if idx <= last:
-            ok = False
-            break
-        last = idx
-    await ctx.assert_that(ok, f"command stages out of order: {names}", node=node.name,
-                          heater=heater, evidence={"stages": names})
+    """Command stages advance through the documented pipeline (retries may restart at connecting)."""
+    raw = stage_names(cmd)
+    names = pipeline_stages(raw)
+    problem = stage_order_problem(names)
+    ok = problem is None
+    await ctx.assert_that(ok, f"command stages out of order ({problem}): {raw}", node=node.name,
+                          heater=heater, evidence={"stages": raw})
     await ctx.assert_that(names and names[0] == "received", f"command did not start with "
                           f"received: {names}", node=node.name, heater=heater)
     await ctx.assert_that(names and names[-1] == "done", f"command did not reach done: {names}",
@@ -106,11 +99,48 @@ async def radio_heater(ctx, label):
     return None, state
 
 
-def reading_count(dump, label):
-    for heater in (dump or {}).get("heaters", []):
+def hub_heater(hub_dto, label):
+    """One HubHeaterDto from GET /api/hub (health counters and age for a heater)."""
+    for heater in (hub_dto or {}).get("heaters") or []:
         if heater.get("label") == label:
-            health = heater.get("health") or {}
-            return health.get("okCount") or 0, health.get("lastOkTs")
-    return 0, None
+            return heater
+    return {}
+
+
+def reading_count(hub_dto, label):
+    """(okCount, lastOkTs) for a heater, from the hub's own /api/hub document."""
+    heater = hub_heater(hub_dto, label)
+    return heater.get("okCount") or 0, heater.get("lastOkTs")
+
+
+def remote_connection(dump):
+    """RemoteRepository.ConnectionState out of a node dump."""
+    return ((dump or {}).get("remote") or {}).get("connection") or {}
+
+
+def remote_online(dump):
+    return bool(remote_connection(dump).get("online"))
+
+
+def remote_down(dump):
+    conn = remote_connection(dump)
+    return (not conn.get("online")) and bool(conn.get("lastError"))
+
+
+def remote_cache_points(dump, label):
+    """The remote's history cache for one heater, oldest first (unix second ts)."""
+    remote = (dump or {}).get("remote") or {}
+    points = (remote.get("cachePoints") or {}).get(label) or []
+    return sorted(points, key=lambda r: r.get("ts") or 0)
+
+
+def remote_backfill_rows(dump):
+    """How many history rows the remote's cache holds (the app has no separate backfill counter)."""
+    remote = (dump or {}).get("remote") or {}
+    explicit = remote.get("backfillRows") or (remote.get("backfill") or {}).get("rows")
+    if explicit:
+        return explicit
+    per_heater = (remote.get("cache") or {}).get("perHeater") or {}
+    return sum(int(v or 0) for v in per_heater.values())
 
 

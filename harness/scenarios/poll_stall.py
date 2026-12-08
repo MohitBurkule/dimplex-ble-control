@@ -28,26 +28,30 @@ class PollStall(Scenario):
         hub = ctx.node("node1")
         stalled_addr = ctx.addr(STALLED)
         await c.wait_readings(ctx, hub, [STALLED, HEALTHY])
-        dump = await hub.dump()
-        healthy_before, _ = c.reading_count(dump, HEALTHY)
-        stalled_before, _ = c.reading_count(dump, STALLED)
+        healthy_before, _ = c.reading_count(await hub.get("/api/hub"), HEALTHY)
+        stalled_before, _ = c.reading_count(await hub.get("/api/hub"), STALLED)
 
         await ctx.fault("hang_connect", addr=stalled_addr, ms=HANG_MS)
-        await ctx.sleep(7, why="poll cycles against a hanging heater")
+        # The app polls heaters one after another inside one cycle and retries a failed connect
+        # (HeaterController withHeater: 3 attempts + backoff), so a hung heater delays the whole
+        # cycle. Observe for long enough that the stalled cycle finished and the next one ran, or the
+        # other heaters simply have not had their turn yet.
+        await ctx.sleep(max(30.0, 2.5 * ctx.poll_seconds),
+                        why="poll cycles against a hanging heater")
 
-        dump = await hub.dump()
-        healthy_after, _ = c.reading_count(dump, HEALTHY)
+        hub_dto = await hub.get("/api/hub")
+        healthy_after, _ = c.reading_count(hub_dto, HEALTHY)
         await ctx.assert_that(healthy_after > healthy_before,
                               f"{HEALTHY} was not refreshed while {STALLED} hung "
                               f"({healthy_before} -> {healthy_after})", node="node1",
-                              heater=HEALTHY, evidence={"dump": dump.get("heaters")})
+                              heater=HEALTHY, evidence={"heaters": hub_dto.get("heaters")})
 
-        health = _health(dump, STALLED)
+        health = c.hub_heater(hub_dto, STALLED)
         await ctx.assert_that(health.get("lastError") or health.get("failCount", 0) > 0,
                               f"{STALLED}: no error recorded for the stalled polls: {health}",
                               node="node1", heater=STALLED, severity="warn", evidence=health)
         logs = await hub.get("/api/logs?limit=100")
-        lines = [l.get("msg") for l in logs.get("logs", []) if l.get("heater") == STALLED]
+        lines = [l.get("message") for l in logs if l.get("heater") == STALLED]
         await ctx.assert_that(bool(lines), f"{STALLED}: no per-heater log lines", node="node1",
                               heater=STALLED, severity="warn", evidence={"logs": lines[:5]})
 
@@ -60,26 +64,20 @@ class PollStall(Scenario):
         # recover
         await ctx.clear_radio_faults()
         recovered = now_ms()
-        await ctx.wait_until(lambda: _fresh_reading(ctx, hub, STALLED, recovered), timeout=40,
+        await ctx.wait_until(lambda: _fresh_reading(ctx, hub, STALLED, recovered),
+                             timeout=max(40.0, 2 * ctx.poll_seconds + 20),
                              what=f"{STALLED} refreshed again")
         took = (now_ms() - recovered) / 1000.0
         await ctx.assert_that(took <= 3 * ctx.poll_seconds + 10,
                               f"{STALLED} took {took:.1f}s to recover", node="node1",
                               heater=STALLED, evidence={"seconds": took})
 
-        stalled_after, _ = c.reading_count(await hub.dump(), STALLED)
+        stalled_after, _ = c.reading_count(await hub.get("/api/hub"), STALLED)
         await ctx.assert_that(stalled_after > stalled_before,
                               f"{STALLED}: no poll succeeded after the fault cleared",
                               node="node1", heater=STALLED,
                               evidence={"before": stalled_before, "after": stalled_after})
         await ctx.assert_that(True, "poll_stall completed", node="node1")
-
-
-def _health(dump, label):
-    for heater in (dump or {}).get("heaters", []):
-        if heater.get("label") == label:
-            return heater.get("health") or {}
-    return {}
 
 
 async def _fresh_reading(ctx, node, label, since_ms):

@@ -27,7 +27,8 @@ from harness import emulators as emu                       # noqa: E402
 from harness import scenarios as scenario_registry          # noqa: E402
 from harness.invariants import Checker, Issue                # noqa: E402
 from harness.netproxy import Proxy                          # noqa: E402
-from harness.nodes import FakeNode, EmulatorNode, ports_for, DEVICE_HUB_PORT  # noqa: E402
+from harness.nodes import (FakeNode, EmulatorNode, NodeError, ports_for,  # noqa: E402
+                           DEVICE_HUB_PORT)
 from harness.radio import Radio                              # noqa: E402
 from harness.report import Timeline, now_ms                 # noqa: E402
 
@@ -123,10 +124,15 @@ class RunContext:
         raise KeyError(f"{getattr(node, 'name', node)} has no heater {label!r}")
 
     def route_url(self, name_or_node):
+        """The route URL a *node* dials: inside an emulator the host is 10.0.2.2."""
         name = name_or_node if isinstance(name_or_node, str) else name_or_node.name
-        route = self.routes[name]
-        host = "127.0.0.1"
-        return f"http://{host}:{route.listen_port}"
+        host = "127.0.0.1" if self.cfg.fake else "10.0.2.2"
+        return f"http://{host}:{self.routes[name].listen_port}"
+
+    def host_route_url(self, name_or_node):
+        """The same route as seen from the driver (the host itself)."""
+        name = name_or_node if isinstance(name_or_node, str) else name_or_node.name
+        return f"http://127.0.0.1:{self.routes[name].listen_port}"
 
     # ------------------------------------------------------------------ driver actions
     def action(self, name, **kv):
@@ -253,7 +259,10 @@ class RunContext:
         self.action("command", node=node.name, heater=label, what=what, body=body,
                     via=(base or node.url))
         posted = await node.post(path, body or {}, base=base)
-        cid = posted["id"]
+        # the real app answers 202 with a CommandDto whose id field is `commandId`
+        cid = posted.get("commandId") or posted.get("id")
+        if not cid:
+            raise NodeError(f"POST {path} returned no command id: {posted}")
         async def terminal():
             cmd = await node.get(f"/api/commands/{cid}", base=base)
             return cmd if (cmd.get("done") or cmd.get("failed")) else False
@@ -428,7 +437,12 @@ class Driver:
             await node.configure(node_cfg)
             await node.start()
             if not self.cfg.fake:
-                await node.wait_ready(timeout=90)
+                if node.serves_hub:
+                    await node.wait_ready(timeout=90)
+                else:
+                    # a remote-only phone runs no TrackerService, so it serves no hub HTTP:
+                    # prove it started through the DebugReceiver instead
+                    await node.wait_started(timeout=90)
             ctx.action("configure", node=spec.name, heaters=[h["label"] for h in heaters],
                        peers=[spec.peers], remote=remote_url)
             self.say(f"configured {spec.name}: {len(heaters)} heaters, "

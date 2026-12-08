@@ -37,12 +37,12 @@ class TailscaleFlap(Scenario):
         await ctx.proxy_fault("node1", {"kind": "flap", "up_ms": 600, "down_ms": 900})
         await ctx.wait_until(lambda: _down(remote), timeout=20, what="remote notices the outage")
         dump = await remote.dump()
-        remote_state = dump.get("remote") or {}
-        await ctx.assert_that(remote_state.get("last_error"),
+        remote_state = c.remote_connection(dump)
+        await ctx.assert_that(remote_state.get("lastError"),
                               "remote went unreachable without recording an error",
                               node="node2", evidence=remote_state)
-        await ctx.assert_that(remote_state.get("unreachable_since"),
-                              "remote did not stamp unreachable_since", node="node2",
+        await ctx.assert_that(remote_state.get("offlineSince"),
+                              "remote did not stamp offlineSince", node="node2",
                               evidence=remote_state)
 
         # 2) a blackhole is the nastier Tailscale failure: connections hang instead of failing
@@ -79,13 +79,13 @@ class TailscaleFlap(Scenario):
                                   f"hub did not count the tunnel outage: {ts}", node="node1",
                                   evidence=ts)
             logs = await hub.get("/api/logs?limit=50")
-            mentioned = [l for l in logs.get("logs", [])
-                         if "tailscale" in (l.get("msg") or "").lower()
+            mentioned = [l for l in logs
+                         if "tailscale" in (l.get("message") or "").lower()
                          or "tailscale" in (l.get("category") or "").lower()
-                         or "tunnel" in (l.get("msg") or "").lower()]
+                         or "tunnel" in (l.get("message") or "").lower()]
             await ctx.assert_that(bool(mentioned), "hub logged no Tailscale outage line",
                                   node="node1", severity="warn",
-                                  evidence={"logs": logs.get("logs", [])[:5]})
+                                  evidence={"logs": logs[:5]})
             await ctx.tailscale(hub, True)
         else:
             await ctx.assert_that(True, "app exposes no tailscale debug hook; detection unverified",
@@ -102,13 +102,11 @@ def _ok_count(dto, label):
 
 
 async def _connected(node):
-    return ((await node.dump()).get("remote") or {}).get("connected")
+    return c.remote_online(await node.dump())
 
 
 async def _down(node):
-    dump = await node.dump()
-    remote = dump.get("remote") or {}
-    return (not remote.get("connected")) and bool(remote.get("fail_count"))
+    return c.remote_down(await node.dump())
 
 
 SCENARIO = TailscaleFlap()

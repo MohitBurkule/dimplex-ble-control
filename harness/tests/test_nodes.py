@@ -80,7 +80,7 @@ async def command_done(node, label, what, body):
         cmd = await node.post(f"/api/heater/{label}/{what}", body)
     except Exception as e:
         raise AssertionError(f"POST {what} failed: {e}")
-    cid = cmd["id"]
+    cid = cmd["commandId"]
     async def terminal():
         state = await node.get(f"/api/commands/{cid}")
         return state if (state.get("done") or state.get("failed")) else False
@@ -102,10 +102,10 @@ def test_fake_node_polls_and_serves_status():
                 assert reading["mode"] in ("eco", "manual", "timer", "frost")
                 assert reading["room"] == pytest.approx(18.0, abs=1.0)
                 dto = await node.get("/api/hub")
-                assert dto["hub"] == "node1" and dto["heaters"][0]["okCount"] >= 1
+                assert dto["hubName"] == "node1" and dto["heaters"][0]["okCount"] >= 1
                 dump = await node.dump()
                 assert dump["db"]["readings"] >= 2
-                assert dump["settings"]["token"] == "***"
+                assert dump["settings"]["hubToken"] == "***"
             finally:
                 await node.close()
     asyncio.run(run())
@@ -140,8 +140,8 @@ def test_heater_command_reaches_the_radio_with_monotonic_stages():
                 await wait_for(lambda: radio.heaters[A].peripheral is not None, what="radio ready")
                 cmd = await command_done(node, "Living room", "temp", {"temp": 23})
                 assert cmd["done"] and not cmd["failed"], cmd
-                assert [s["name"] for s in cmd["stages"]][-1] == "done"
-                stages = [s["name"] for s in cmd["stages"]]
+                assert [s["stage"] for s in cmd["stages"]][-1] == "done"
+                stages = [s["stage"] for s in cmd["stages"]]
                 order = ["received", "queued", "connecting", "writing", "verifying", "done"]
                 assert stages == [s for s in order if s in stages], stages
                 _, st = await radio_http(radio, "/state")
@@ -178,9 +178,9 @@ def test_command_retries_after_the_link_drops():
                                  {"kind": "drop_after_write", "addr": A, "prob": 1, "count": 1})
                 cmd = await command_done(node, "Living room", "temp", {"temp": 24})
                 assert cmd["done"] and not cmd["failed"], cmd
-                failed = [a for a in cmd["attempts"] if not a["ok"]]
-                assert len(failed) == 1, cmd["attempts"]
-                assert len(cmd["attempts"]) == 2
+                # retries are reported in the trace, not in the CommandDto (like the real app)
+                names = [r["name"] for r in node.traces()]
+                assert "command_attempt_failed" in names, names[-20:]
                 _, st = await radio_http(radio, "/state")
                 assert {h["addr"]: h for h in st["heaters"]}[A]["target"] == 24
             finally:
@@ -195,9 +195,9 @@ def test_ui_event_maps_to_commands():
             try:
                 cmd = await node.ui_event("set_temp", heater="Living room", temp=19)
                 assert cmd["action"] == "Set 19 °C"
-                await wait_for(lambda: node.get(f"/api/commands/{cmd['id']}"), what="command")
-                done = await wait_for(
-                    lambda: _done(node, cmd["id"]), what="ui command done")
+                cid = cmd["commandId"]
+                await wait_for(lambda: node.get(f"/api/commands/{cid}"), what="command")
+                done = await wait_for(lambda: _done(node, cid), what="ui command done")
                 assert done["done"]
                 with pytest.raises(Exception):
                     await node.ui_event("launch_missiles")
@@ -227,7 +227,7 @@ def test_two_hubs_ownership_flips_with_rssi_and_forwards_commands():
                 # the non-owner forwards, and mirrors the owner's stages
                 cmd = await command_done(two, "Living room", "temp", {"temp": 22})
                 assert cmd["done"], cmd
-                assert cmd["owner"] == "node1"
+                assert cmd["ownerHub"] == "node1"
                 # RSSI flips: ownership follows on the next poll cycles
                 await radio_post(radio, "/rssi", {"hub": "node1", "addr": A, "dbm": -85})
                 await radio_post(radio, "/rssi", {"hub": "node2", "addr": A, "dbm": -40})
@@ -269,7 +269,7 @@ def test_remote_recovers_through_proxy_faults_and_backfills():
                 await proxy.set_fault("hub", None)
                 await wait_for(lambda: remote_connected(remote), what="remote recovers", timeout=10)
                 dump = await remote.dump()
-                assert dump["remote"]["backfill_rows"] >= 1
+                assert dump["remote"]["backfillRows"] >= 1
                 assert dump["db"]["remoteCache"] >= 1
             finally:
                 await remote.close()
@@ -279,12 +279,12 @@ def test_remote_recovers_through_proxy_faults_and_backfills():
 
 async def remote_connected(node):
     dump = await node.dump()
-    return dump["remote"]["connected"]
+    return dump["remote"]["connection"]["online"]
 
 
 async def remote_down(node):
     dump = await node.dump()
-    return not dump["remote"]["connected"] and dump["remote"]["fail_count"] > 0
+    return not dump["remote"]["connection"]["online"] and bool(dump["remote"]["connection"]["lastError"])
 
 
 def test_trace_rows_have_the_contract_shape():

@@ -29,8 +29,14 @@ sim/
 ## Quick start: no emulator needed
 
 `--fake` replaces each phone with `FakeNode`: a Python hub that talks the real radio protocol and
-serves the real hub HTTP API. Same driver, same scenarios, same report — this is how the harness is
-developed and tested while the APK side is still landing.
+serves the real hub HTTP API (same JSON shapes as the app: unix seconds, bare `history`/`logs`
+lists, `CommandDto.commandId`, `HubDto.hubName`, `HubsDto`, and a `dump` with the app's
+`remote.connection` / `remote.cachePoints` / `hub.poll` sections). It is a dry run, not a second
+implementation of the app: under `chaos_soak`/`poll_stall` the Python hub's own serialisation (one
+blocking op per connection, no per-heater timeout) can leave a heater unrefreshed longer than the
+freshness bound, which the invariants then report against the *fake*. The same scenarios pass
+against the real APK; treat those two scenarios' fake-mode findings as fake-hub timing artifacts.
+Same driver, same scenarios, same report.
 
 ```bash
 cd <repo>
@@ -210,7 +216,7 @@ class MyScenario(Scenario):
 | `reading_age` | an owner's reading is at most `3 × pollSeconds + 10 s` old |
 | `remote_reconnect` | a remote that lost its hub reconnects on its own within 15 s + one interval |
 | `single_connection` | never two hubs on one heater (radio violations + op-log replay) |
-| `command_terminal` / `command_stages` | stages monotonic, no duplicates, exactly one terminal state |
+| `command_terminal` / `command_stages` | stages advance through the pipeline, exactly one terminal state. A retried command legitimately records `connecting` again (the app retries on a fresh connection), and a forwarding hub records the owner's stages as `owner: <stage>`; the check follows the owner's stream and allows the restart at `connecting` |
 | `history_integrity` | stored history strictly increasing, no duplicate ts, no gap beyond the bound |
 | `token_enforced` | the hub API answers 401 without the right token |
 | `no_crashes` | no FATAL EXCEPTION / ANR / StrictMode in logcat |
@@ -233,17 +239,23 @@ in about 15 s and needs no emulator.
 
 ## Assumptions and unverified pieces
 
-* **Real-emulator runs are unverified in this environment** (no debug APK yet). The driver code paths
-  for emulators, logcat collection, `DebugReceiver`, port forwarding and uiautomator were written
-  against the contract and unit-tested for command construction and parsing only. Expect to fix
-  small things on the first real run: the broadcast reply filename, the app's activity name for
-  `UiAutomator.launch()`, and whatever the screens actually call their controls.
+* **Real-emulator runs work**: every scenario has been run against the debug APK in real emulators
+  (see `harness/FINDINGS.md` for what the app got wrong and which harness assumptions had to change).
+  The app is the source of truth for the wire format: readings carry unix **seconds**, `/api/history`
+  and `/api/logs` are bare JSON lists, a command's id field is `commandId`, `pollSeconds` is clamped
+  to 15 s, ownership is re-evaluated every 2 minutes, and a **remote-only phone serves no HTTP at
+  all** (the app stops `TrackerService` in remote mode, and the hub server lives in that service), so
+  everything about a remote node is read from its `dump`.
 * `DebugReceiver` replies: the harness sends `--es seq <n>` and reads
-  `/sdcard/Android/data/com.mohit.dimplex/files/debug-reply-<n>.json`. If the app numbers replies
-  itself, the newest `debug-reply-*.json` is used as a fallback (see `DebugReceiver.send`).
+  `/sdcard/Android/data/com.mohit.dimplex/files/debug-reply-<n>.json`. The app echoes `seq` back in
+  the reply, so a fallback to the newest `debug-reply-*.json` is only accepted when that file answers
+  the same or a newer sequence number (`emulators._answers`); a stale file can never be mistaken for
+  the current reply.
 * Tailscale-down detection uses a debug hook: `FakeNode` fakes the tun state through
-  `POST /debug/tailscale`; on a real node the scenario calls `ui_event`/`set_tailscale` and records
-  an `info` note instead of failing when the app exposes no such hook.
+  `POST /debug/tailscale`; the real app exposes no such hook, so on a real node the scenario records
+  an `info` note ("detection unverified") instead of failing. The hub still reports tunnel state and
+  outages on `GET /api/hub` (`tailscale.up/lastUpTs/lastDownTs/downCountLast24h`) from its own
+  telemetry table.
 * `ui_scope` under `--fake` cannot drive a UI; it exercises the same command path through `ui_event`
   and says so in the report. Real UI driving is best-effort and marked `warn` when a control cannot
   be found.

@@ -55,7 +55,7 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
     private var socket: ServerSocket? = null
     private var job: Job? = null
 
-    /** True between a deliberate rebind()/stop() and the next bind, to keep the log quiet. */
+    /** True once stop() has closed the socket, to keep the log quiet. */
     @Volatile
     private var closing = false
 
@@ -102,15 +102,6 @@ class HubServer(private val ctx: Context, private val port: Int, private val tok
                 if (isActive) delay(REBIND_DELAY_MS)
             }
         }
-    }
-
-    /**
-     * Re-bind the listening socket: closing it makes the accept loop bind 0.0.0.0 again, which is what
-     * a hub needs after Wi-Fi or the Tailscale tunnel came back (new interfaces, same port).
-     */
-    fun rebind() {
-        closing = true
-        runCatching { socket?.close() }
     }
 
     /** Restart the whole server when its accept loop died (crash, port taken by someone else, ...). */

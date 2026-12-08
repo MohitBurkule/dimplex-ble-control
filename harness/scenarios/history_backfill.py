@@ -15,7 +15,9 @@ class HistoryBackfill(Scenario):
     name = "history_backfill"
     description = "remote joins late: cache complete, deduped across 2 hubs, gaps filled"
     poll_seconds = 0.5
-    timeout_s = 240.0
+    # pollSeconds is 15 s in a real run, so "history piles up" takes minutes, not seconds
+    rows_while_away = 5
+    timeout_s = 420.0
 
     def build(self, node_count=None):
         return [
@@ -37,12 +39,16 @@ class HistoryBackfill(Scenario):
             await coro
         await c.wait_readings(ctx, hub, LABELS)
         await c.wait_readings(ctx, hub2, LABELS)
+        # ownership is re-evaluated every 2 minutes: a hub only stores history for what it owns,
+        # so wait until each hub actually owns its heater before the outage
+        await c.wait_owner(ctx, hub, LABELS[0], "node1", timeout=150)
+        await c.wait_owner(ctx, hub2, LABELS[1], "node2", timeout=150)
 
         # the remote loses its path, then history piles up
         await ctx.proxy_fault("node1", {"kind": "down"})
         await ctx.wait_until(lambda: _down(remote), timeout=20, what="remote offline")
-        await c.wait_history_rows(ctx, hub, LABELS[0], 8, timeout=40)
-        await c.wait_history_rows(ctx, hub2, LABELS[1], 8, timeout=40)
+        await c.wait_history_rows(ctx, hub, LABELS[0], self.rows_while_away, timeout=150)
+        await c.wait_history_rows(ctx, hub2, LABELS[1], self.rows_while_away, timeout=150)
 
         # path returns: the remote reconnects and backfills
         await ctx.proxy_fault("node1", None)
@@ -66,7 +72,8 @@ class HistoryBackfill(Scenario):
             await ctx.assert_that(len(set(ts)) == len(ts), f"{label}: duplicate ts in cache",
                                   node="node3", heater=label,
                                   evidence={"dups": len(ts) - len(set(ts))})
-            span = (max(ts) - min(ts)) / 1000.0 if ts else 0
+            # the API reports unix seconds, so the span is measured through the ms helper
+            span = (ts_ms(max(ts)) - ts_ms(min(ts))) / 1000.0 if ts else 0
             await ctx.assert_that(span >= 2 * ctx.poll_seconds,
                                   f"{label}: cache only covers {span:.1f}s", node="node3",
                                   heater=label, evidence={"rows": len(ts), "spanSec": span})
@@ -92,8 +99,10 @@ class HistoryBackfill(Scenario):
 
         # dedupe across both hubs: the remote's cache must not contain two rows for one timestamp
         dump = await remote.dump()
-        cache = (dump.get("remote") or {}).get("cache") or {}
-        dups = {label: len(rows) - len(set(rows)) for label, rows in cache.items()}
+        dups = {}
+        for label in LABELS:
+            rows = c.remote_cache_points(dump, label)
+            dups[label] = len(rows) - len({r.get("ts") for r in rows})
         await ctx.assert_that(all(v == 0 for v in dups.values()),
                               f"duplicate timestamps across hubs: {dups}", node="node3",
                               evidence=dups)
@@ -101,25 +110,20 @@ class HistoryBackfill(Scenario):
 
 
 async def _connected(node):
-    return ((await node.dump()).get("remote") or {}).get("connected")
+    return c.remote_online(await node.dump())
 
 
 async def _down(node):
-    remote = (await node.dump()).get("remote") or {}
-    return (not remote.get("connected")) and bool(remote.get("fail_count"))
+    return c.remote_down(await node.dump())
 
 
 async def _backfilled(node):
-    remote = (await node.dump()).get("remote") or {}
-    return (remote.get("backfill_rows") or 0) >= 1
+    return c.remote_backfill_rows(await node.dump()) >= 1
 
 
 async def _cache_rows(node, label, minimum):
-    dump = await node.dump()
-    rows = ((dump.get("remote") or {}).get("cache") or {}).get(label) or []
-    # cache is {ts: row} for FakeNode, or a list in other implementations
-    values = list(rows.values()) if isinstance(rows, dict) else list(rows)
-    return values if len(values) >= minimum else False
+    rows = c.remote_cache_points(await node.dump(), label)
+    return rows if len(rows) >= minimum else False
 
 
 SCENARIO = HistoryBackfill()

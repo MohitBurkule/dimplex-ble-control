@@ -140,20 +140,20 @@ def test_single_connection_reports_radio_violations():
 def test_command_terminal_flags_bad_stages_and_state():
     node = StubNode("node1")
     node.dump_data["commands"] = [
-        {"id": "a", "label": "Living room", "stages": [{"name": "received"},
-                                                       {"name": "writing"},
-                                                       {"name": "queued"}],
-         "createdAt": ms(-1000)},
-        {"id": "b", "label": "Living room", "stages": [{"name": "received"}],
-         "done": True, "failed": True, "createdAt": ms(-1000)},
-        {"id": "c", "label": "Living room", "stages": [{"name": "received"}],
-         "createdAt": ms(-300_000)},
+        {"commandId": "a", "heater": "Living room", "stages": [{"stage": "received"},
+                                                               {"stage": "writing"},
+                                                               {"stage": "queued"}],
+         "createdTs": ms(-1000)},
+        {"commandId": "b", "heater": "Living room", "stages": [{"stage": "received"}],
+         "done": True, "failed": True, "createdTs": ms(-1000)},
+        {"commandId": "c", "heater": "Living room", "stages": [{"stage": "received"}],
+         "createdTs": ms(-300_000)},
     ]
     ctx = StubCtx([node])
     ctx.snapshots = [{"t": ms(), "dumps": {"node1": node.dump_data}}]
     issues = asyncio.run(_run("command_terminal", ctx))
     kinds = " ".join(i.detail for i in issues)
-    assert "out of order" in kinds
+    assert "go backwards" in kinds
     assert "both done and failed" in kinds
     assert "still running" in kinds
 

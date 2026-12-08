@@ -45,7 +45,8 @@ class ChaosSoak(Scenario):
     async def run(self, ctx):
         duration = float(ctx.minutes or (0.5 if ctx.cfg.fake else 2.0)) * 60.0
         rng = random.Random(ctx.cfg.seed)
-        hubs = [name for name, node in ctx.nodes.items() if node.cfg.get("hubEnabled", True)]
+        # a remote-only phone serves no hub API at all (no TrackerService in remote mode)
+        hubs = [name for name, node in ctx.nodes.items() if node.serves_hub]
         remote = next((n for n in ctx.nodes if (ctx.nodes[n].cfg.get("remote") or {}).get("enabled")),
                       None)
         configured = sorted({label for name in hubs
@@ -82,12 +83,15 @@ class ChaosSoak(Scenario):
                     await ctx.command(hub, label, what, body, timeout=45)
                 except Exception as e:      # commands may fail during injected faults
                     ctx.action("command_failed", node=hub.name, heater=label, error=str(e))
-            await ctx.sleep(rng.uniform(1.0, 2.5), why=f"chaos cycle {cycle}")
+            # hold the faults across at least one poll attempt: with pollSeconds=15 s a 2 s window
+            # would almost never land inside a poll cycle and the soak would test nothing
+            await ctx.sleep(max(2.0, rng.uniform(0.8, 1.2) * ctx.poll_seconds),
+                            why=f"chaos cycle {cycle}")
 
             # heal and confirm the system comes back
             await ctx.clear_radio_faults()
             await ctx.clear_proxy_faults()
-            await ctx.sleep(0.8, why="recovery window")
+            await ctx.sleep(max(0.8, 0.5 * ctx.poll_seconds), why="recovery window")
             try:
                 await ctx.node(hubs[0]).get("/api/status", timeout=10)
             except Exception as e:
@@ -120,7 +124,7 @@ def c_heater_labels(ctx, name):
 
 
 async def _connected(node):
-    return ((await node.dump()).get("remote") or {}).get("connected")
+    return c.remote_online(await node.dump())
 
 
 SCENARIO = ChaosSoak()
